@@ -1,9 +1,7 @@
 CLI := bin/telegram-harvest
 BINDIR ?= $(HOME)/.local/bin
-GO_FILES := $(shell find cmd internal -type f -name '*.go' | sort)
-GO_SOURCE_SET := $(shell shasum -a 256 $(GO_FILES) go.mod go.sum | shasum -a 256 | awk '{print $$1}')
-GO_SOURCE_STAMP := bin/.go-sources-$(GO_SOURCE_SET)
-GO_SOURCE_CHANGED := $(if $(wildcard $(GO_SOURCE_STAMP)),,build-source-changed)
+GO_FILES = $(shell find cmd internal -type f -name '*.go' | sort)
+GO_BUILD_FLAGS := -trimpath
 PROFILE ?=
 PROFILE_ARG = --profile "$(PROFILE)"
 REQUIRE_PROFILE = @test -n "$(strip $(PROFILE))" || { printf "PROFILE=main|study|<account-name> is required\n"; exit 2; }
@@ -22,7 +20,7 @@ TRANSCRIPTION_FLAGS = \
 
 .PHONY: message-prepare message-show message-send message-draft
 
-.PHONY: help setup build build-source-changed install fmt fmt-check test race check audit verify account-add account-list doctor login daily daily-catchup daily-download-media transcribe-file chats topics dump sync account-sync account-folders account-organize interview-topic-update interview-topic-publish print-shop-publish direct-reply interview-topic-replace-video download-media compact agent-view refresh-agent-view clean
+.PHONY: help setup build check-build-inputs install fmt fmt-check test race check audit verify account-add account-list doctor login daily daily-catchup daily-download-media transcribe-file chats topics dump sync account-sync account-folders account-organize interview-topic-update interview-topic-publish print-shop-publish direct-reply interview-topic-replace-video download-media compact agent-view refresh-agent-view clean
 
 help:
 	@printf "Available commands:\\n"
@@ -79,13 +77,35 @@ install: $(CLI)
 		ln -s "$$target" "$(BINDIR)/"; \
 	fi
 
-build-source-changed:
+check-build-inputs:
 
-$(CLI): $(GO_SOURCE_CHANGED)
-	@mkdir -p "$(dir $@)"
-	go build -trimpath -o "$@" ./cmd/telegram-harvest
-	@rm -f bin/.go-sources-*
-	@touch "$(GO_SOURCE_STAMP)"
+$(CLI): check-build-inputs
+	@set -eu; \
+	fingerprint() { \
+		toolchain=$$(go env -json GOVERSION GOOS GOARCH CGO_ENABLED GOFLAGS) || return; \
+		files=$$(find cmd internal -type f -name '*.go' -exec shasum -a 256 {} +) || return; \
+		files=$$(printf '%s\n' "$$files" | LC_ALL=C sort) || return; \
+		modules=$$(shasum -a 256 go.mod go.sum) || return; \
+		digest=$$(printf '%s\n' "$(GO_BUILD_FLAGS)" "$$toolchain" "$$files" "$$modules" | shasum -a 256) || return; \
+		printf '%s\n' "$${digest%% *}"; \
+	}; \
+	key=$$(fingerprint); \
+	stamp="$(dir $@).go-sources-$$key"; \
+	if [ "$@" -ef "$$stamp" ]; then exit 0; fi; \
+	mkdir -p "$(dir $@)"; \
+	stage=$$(mktemp -d "$(dir $@).build.XXXXXXXX"); \
+	trap 'rm -rf "$$stage"' 0; \
+	trap 'exit 1' HUP INT TERM; \
+	go build $(GO_BUILD_FLAGS) -o "$$stage/binary" ./cmd/telegram-harvest; \
+	if [ "$$key" != "$$(fingerprint)" ]; then \
+		printf '%s\n' 'Сборочные входы изменились во время сборки. Повтори make build.' >&2; exit 1; \
+	fi; \
+	ln "$$stage/binary" "$$stage/stamp"; \
+	mv -f "$$stage/binary" "$@"; \
+	mv -f "$$stage/stamp" "$$stamp"; \
+	for old in "$(dir $@)".go-sources-*; do \
+		if [ "$$old" != "$$stamp" ]; then rm -f "$$old"; fi; \
+	done
 
 fmt:
 	gofmt -w $(GO_FILES)

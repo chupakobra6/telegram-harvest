@@ -35,12 +35,16 @@ func TestMakeBuildTracksContentWithPreservedModificationTimes(t *testing.T) {
 	write("go.sum", "fixture checksum\n")
 	fakeGo := filepath.Join(root, "fake-bin", "go")
 	if err := os.WriteFile(fakeGo, []byte(`#!/bin/sh
+if [ "$1" = 'env' ]; then
+  printf '{"GOVERSION":"%s","GOOS":"darwin","GOARCH":"arm64","CGO_ENABLED":"1","GOFLAGS":""}\n' "$HARVEST_TEST_TOOLCHAIN"
+  exit 0
+fi
 printf 'build\n' >> "$HARVEST_TEST_BUILD_LOG"
 if [ -f "$HARVEST_TEST_BUILD_FAILURE" ]; then exit 1; fi
 while [ "$#" -gt 0 ]; do
   if [ "$1" = '-o' ]; then
     shift
-    printf 'fixture binary\n' > "$1"
+    printf 'fixture binary %s\n' "$HARVEST_TEST_TOOLCHAIN" > "$1"
     exit 0
   fi
   shift
@@ -51,10 +55,12 @@ exit 1
 	}
 	logPath := filepath.Join(root, "build.log")
 	failurePath := filepath.Join(root, "fail-build")
+	toolchain := "go1.27.2"
 	command := func(args ...string) *exec.Cmd {
 		cmd := exec.Command("make", args...)
 		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(fakeGo)+string(os.PathListSeparator)+os.Getenv("PATH"), "HARVEST_TEST_BUILD_LOG="+logPath, "HARVEST_TEST_BUILD_FAILURE="+failurePath)
+		cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(fakeGo)+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"HARVEST_TEST_BUILD_LOG="+logPath, "HARVEST_TEST_BUILD_FAILURE="+failurePath, "HARVEST_TEST_TOOLCHAIN="+toolchain)
 		return cmd
 	}
 	build := func(wantCalls int) {
@@ -119,6 +125,22 @@ exit 1
 	}
 	build(9)
 	build(9)
+	toolchain = "go1.27.4"
+	build(10)
+	build(10)
+	binary := filepath.Join(root, "bin", "telegram-harvest")
+	if got := readCLIFile(t, binary); got != "fixture binary go1.27.4\n" {
+		t.Fatalf("compiler change did not publish its binary: %q", got)
+	}
+	write("bin/mismatched", "binary from another build\n")
+	if err := os.Rename(filepath.Join(root, "bin", "mismatched"), binary); err != nil {
+		t.Fatal(err)
+	}
+	build(11)
+	build(11)
+	if got := readCLIFile(t, binary); got != "fixture binary go1.27.4\n" {
+		t.Fatalf("stamp was accepted for a different binary: %q", got)
+	}
 
 	t.Run("install preserves existing paths", func(t *testing.T) {
 		dir := filepath.Join(root, "installed bin")

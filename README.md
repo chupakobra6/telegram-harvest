@@ -82,7 +82,7 @@ bin/telegram-harvest --profile study <command>
 bin/telegram-harvest --profile <account-name> <command>
 ```
 
-Makefile повторяет эту модель: команды, которые читают профиль, требуют `PROFILE=main|study|<account-name>`. Первый Make-запуск собирает `bin/telegram-harvest`; следующие запуски переиспользуют бинарник, пока не изменятся имена или содержимое Go sources, `go.mod` или `go.sum`. SHA-256 входов обнаруживает изменения и при сохранённых датах файлов; изменение только даты не запускает компиляцию.
+Makefile повторяет эту модель. Команды, которые читают профиль, требуют `PROFILE=main|study|<account-name>`. Первый Make-запуск собирает `bin/telegram-harvest`. Сборка переиспользуется при совпадении исходников, `go.mod`, `go.sum`, действующей версии Go, целевой платформы, режима CGO и `GOFLAGS`. SHA-256 обнаруживает изменения при сохранённых датах файлов. Метка должна указывать на фактически опубликованный файл, поэтому пересечение двух сборок не выдаёт чужой бинарник за совпавший результат.
 
 ```bash
 make doctor PROFILE=main
@@ -307,7 +307,7 @@ make print-shop-publish PROFILE=main MANIFEST=/absolute/private/print-shop.json
 make print-shop-publish PROFILE=main MANIFEST=/absolute/private/print-shop.json APPLY=1
 ```
 
-После обычной `make build` команда находится в штатном бинарнике; отдельные overlay и пересборка временных исходников не нужны. Make-цель сама пересобирает бинарник только при изменении Go/module-входов.
+После обычной `make build` команда находится в штатном бинарнике. Make проверяет [общие входы сборки](#профили).
 
 Manifest – приватный JSON `0600` или строже, до 1 MiB. Неизвестные поля и дополнительные JSON-объекты отклоняются. Назначение не выбирается через manifest: `profile`, `account_id`, `channel_id` обязаны совпадать с фиксированными значениями. `posts` содержит 1..20 записей в порядке отправки:
 
