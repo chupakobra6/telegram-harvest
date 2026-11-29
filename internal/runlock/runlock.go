@@ -41,20 +41,24 @@ func Acquire(path string) (*Handle, error) {
 
 // AcquireContext waits only for ownership, before the caller performs any work.
 func AcquireContext(ctx context.Context, path string) (*Handle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		lock, err := Acquire(path)
 		if !errors.Is(err, ErrAlreadyLocked) {
 			return lock, err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, errors.Join(err, ctx.Err())
 		case <-ticker.C:
+		}
+		// Both channels can be ready. Preserve the observed contention
+		// even when the retry tick wakes the waiter at the deadline.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, errors.Join(err, ctxErr)
 		}
 	}
 }

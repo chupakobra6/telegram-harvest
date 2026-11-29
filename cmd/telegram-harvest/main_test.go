@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/chupakobra6/telegram-harvest/internal/config"
@@ -78,27 +79,29 @@ func TestDoctorRespectsSessionRuntimeLock(t *testing.T) {
 }
 
 func TestRejectedDumpDoesNotTruncateASRLog(t *testing.T) {
-	dir := t.TempDir()
-	cfg := config.Config{Mode: config.ModeMain, StateDir: dir, SessionPath: filepath.Join(dir, "main.session")}
-	log := filepath.Join(dir, "asr.jsonl")
-	if err := os.WriteFile(log, []byte("existing\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	err := withRuntimeLock(cfg, func() error {
-		var out strings.Builder
-		err := runDump(cfg, nil, []string{"--chat", "self", "--out", "messages.jsonl", "--asr-log", log}, &out)
-		if !errors.Is(err, runlock.ErrAlreadyLocked) {
-			t.Fatalf("dump error=%v", err)
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := config.Config{Mode: config.ModeMain, StateDir: dir, SessionPath: filepath.Join(dir, "main.session")}
+		log := filepath.Join(dir, "asr.jsonl")
+		if err := os.WriteFile(log, []byte("existing\n"), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		return nil
+		err := withRuntimeLock(cfg, func() error {
+			var out strings.Builder
+			err := runDump(cfg, nil, []string{"--chat", "self", "--out", "messages.jsonl", "--asr-log", log}, &out)
+			if !errors.Is(err, runlock.ErrAlreadyLocked) {
+				t.Fatalf("dump error=%v", err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(log)
+		if err != nil || string(data) != "existing\n" {
+			t.Fatalf("log changed: %q %v", data, err)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(log)
-	if err != nil || string(data) != "existing\n" {
-		t.Fatalf("log changed: %q %v", data, err)
-	}
 }
 
 func TestCatchupPublicationOwnsInputsSummaryAndCheckpoint(t *testing.T) {
