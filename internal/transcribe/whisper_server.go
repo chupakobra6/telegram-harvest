@@ -26,6 +26,7 @@ import (
 )
 
 const whisperReadyTimeout = 2 * time.Minute
+const whisperProcessStopGrace = 2 * time.Second
 const whisperTerminalHallucinationProfile = "terminal-exact-v1"
 
 const (
@@ -900,6 +901,8 @@ func (r *WhisperServerRunner) startLocked(ctx context.Context) (time.Duration, e
 	}
 	cmd := exec.Command(strings.TrimSpace(r.opts.WhisperCommand), args...)
 	cmd.Env = commandEnvironment(r.opts.Environment)
+	// A wrapper descendant can keep the copied output open after the server exits.
+	cmd.WaitDelay = whisperProcessStopGrace
 	stdout := &synchronizedBuffer{}
 	stderr := &synchronizedBuffer{}
 	cmd.Stdout = stdout
@@ -1379,7 +1382,7 @@ func (r *WhisperServerRunner) stopProcessLocked(force bool) error {
 	var err error
 	select {
 	case err = <-waitDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(whisperProcessStopGrace):
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}

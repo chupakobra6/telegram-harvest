@@ -532,6 +532,8 @@ Downloader выбирает chunk concurrency автоматически по р
 
 ## ASR pipeline
 
+При остановке локального `whisper-server` сбор захваченного вывода ограничен двумя секундами после выхода серверного процесса, даже если его оболочка оставила открытые дескрипторы.
+
 Канонический production backend — `whisper.cpp large-v3-turbo q5_0 + Metal`, четыре CPU helper threads и `beam_size=5`. Telegram, локальный `transcribe-file` и OBS используют один публичный `adaptive-media-v2`: режим выбирает Harvest после фактического WAV и Silero bounds. CLI позволяет менять только локальные пути к server/model/gate/ffmpeg и включать или выключать транскрибацию.
 
 Тот же production-профиль доступен локальным автоматизациям без Telegram RPC:

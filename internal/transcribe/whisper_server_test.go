@@ -2,6 +2,7 @@ package transcribe
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -9,9 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -123,6 +127,75 @@ GO_WANT_WHISPER_HELPER=1 exec %q -test.run=TestWhisperServerRunnerKeepsModelSess
 	}
 	if runner.ProcessID() <= 0 {
 		t.Fatal("whisper process is not running")
+	}
+}
+
+func TestWhisperServerCloseBoundsInheritedOutput(t *testing.T) {
+	dir := t.TempDir()
+	release := filepath.Join(dir, "release")
+	holderDone := filepath.Join(dir, "holder-done")
+	command := filepath.Join(dir, "wrapped-whisper-server")
+	script := fmt.Sprintf(`#!/bin/sh
+port=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--port" ]; then port="$2"; shift 2; continue; fi
+  shift
+done
+(
+  attempts=0
+  while [ ! -e %q ] && [ "$attempts" -lt 240 ]; do
+    attempts=$((attempts + 1))
+    sleep 0.025
+  done
+  touch %q
+) &
+printf 'ggml_metal_init: found device 0\n' >&2
+GORACE="${GORACE:+$GORACE }atexit_sleep_ms=0" GO_WANT_WHISPER_HELPER=1 GO_WANT_WHISPER_HELPER_GRACEFUL=1 exec %q -test.run=^TestWhisperServerRunnerKeepsModelSession$ -- "$port"
+`, release, holderDone, os.Args[0])
+	if err := os.WriteFile(command, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &WhisperServerRunner{opts: Options{
+		WhisperCommand:   command,
+		WhisperModelPath: filepath.Join(dir, "model.bin"),
+		WhisperThreads:   4,
+		Language:         "ru",
+		FFmpegCommand:    "unused-in-close-test",
+	}}
+	t.Cleanup(func() {
+		if err := os.WriteFile(release, nil, 0o600); err != nil {
+			t.Error(err)
+		}
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(holderDone); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		_ = runner.Close()
+		if _, err := os.Stat(holderDone); err != nil {
+			t.Errorf("release test output holder: %v", err)
+		}
+	})
+	if _, err := runner.startLocked(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- runner.Close() }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, exec.ErrWaitDelay) {
+			t.Fatalf("close with inherited output = %v, want ErrWaitDelay", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("close waited for the wrapper's output holder")
+	}
+	if runner.ProcessID() != 0 {
+		t.Fatal("closed runner still has a process ID")
+	}
+	if err := runner.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
 	}
 }
 
@@ -718,6 +791,14 @@ func TestSelectAdaptiveRouteKeepsShortPathAndProtectsRiskyAudio(t *testing.T) {
 }
 
 func runWhisperServerHelper() {
+	if os.Getenv("GO_WANT_WHISPER_HELPER_GRACEFUL") == "1" {
+		termination := make(chan os.Signal, 1)
+		signal.Notify(termination, syscall.SIGTERM)
+		go func() {
+			<-termination
+			os.Exit(0)
+		}()
+	}
 	args := os.Args
 	portRaw := args[len(args)-1]
 	port, err := strconv.Atoi(portRaw)
