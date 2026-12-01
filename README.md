@@ -544,6 +544,23 @@ bin/telegram-harvest --profile main transcribe-file \
 
 Команда пишет plain UTF-8 transcript в `--output`, а в stdout — ASR contract v4 с `profile_id=adaptive-media-v2`, `validation_status`, выбранными `strategy`/`route_reason`, backend descriptor, diagnostics и timings. `transcribe-file --check` проверяет runtime/model paths без обработки медиа и возвращает `runtime-ready`. OBS доверяет только этому публичному контракту; Whisper, VAD, Metal/decode, language/prompt и post-filter настраиваются только в `internal/transcribe`.
 
+### Проверка локальной расшифровки
+
+После успешного кода выхода проверь статус до решения о повторе. Короткий результат возвращает `transcribed`, проверенный результат с метками времени – `coverage-validated`, отсутствие речи – `no-speech` с пустым файлом. Если задача требует расшифровку речи, сверь соответствующий статус и непустой `--output`. Для контроля конкретного фрагмента прочитай его в этом файле.
+
+Сохрани stdout во временный приватный файл `$receipt` и выведи только квитанцию. Поле `total_ns` содержит общую длительность обработки в наносекундах. Поля `diagnostics` могут отсутствовать в коротком режиме. Удали временный JSON после проверки.
+
+```bash
+jq -ce 'select(.status == "ok" and .contract_version == 4 and
+  (.validation_status | IN("transcribed", "coverage-validated", "no-speech")))
+  | {validation_status, strategy, route_reason, speech_detected,
+     source_audio_duration_seconds: .diagnostics.source_audio_duration_seconds,
+     trailing_speech_coverage: .diagnostics.coverage_validated,
+     total_ns: .total}' "$receipt"
+```
+
+### Выбор режима и проверка покрытия
+
 Медиа короче 180 секунд, где речь начинается раньше 10 секунд, использует быстрый `no_timestamps` short decode с автоопределением языка. При обнаружении крайнего цикла повторов Harvest не публикует этот текст: он один раз повторяет распознавание через timestamped long-form и проверку начала и конца относительно границ речи Silero. Первый и последний сегменты должны пережить фильтрацию; цикл на границе не принимается. Если границы речи отсутствуют или повтор не проходит проверку, команда возвращает ошибку; неполный текст не считается готовым. Проверка не доказывает точность каждого слова и отсутствие пропусков внутри записи. В успешном результате указаны `strategy=native-timestamped-tail-recovery-v6` и `route_reason=short-repetition-recovery`. Версия short-стратегии входит в ключ кэша.
 
 Длительность от 180 секунд либо leading silence от 10 секунд автоматически включает long-form: bounded Silero находит границы речи, сохраняется секундный lead-in, физический 30-секундный WAV probe определяет язык, а затем выполняется один timestamped decode. Русский получает punctuation seed `Да. Нет? Хорошо! Пожалуйста, продолжайте.` без carry; английский и остальные языки — без prompt.
