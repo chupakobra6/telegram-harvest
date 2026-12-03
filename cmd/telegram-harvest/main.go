@@ -473,7 +473,7 @@ func doctorAuthStatus(cfg config.Config, client *mtproto.Client) (string, string
 		if cfg.Mode == config.ModeAccount {
 			return "skipped", "configure the selected main/study API profile credentials"
 		}
-		return "skipped", fmt.Sprintf("set %s and %s to verify live Telegram authorization", cfg.EnvNames("APP_ID"), cfg.EnvNames("APP_HASH"))
+		return "skipped", fmt.Sprintf("set %s and %s to verify live Telegram authorization", cfg.EnvName("APP_ID"), cfg.EnvName("APP_HASH"))
 	}
 	if !fileExists(cfg.SessionPath) {
 		return "reauth_required", fmt.Sprintf("session file is missing; run `%s`", cfg.LoginCommand())
@@ -2232,7 +2232,7 @@ func ensureAllowedChat(cfg config.Config, chat string) error {
 	if cfg.ChatAllowed(chat) {
 		return nil
 	}
-	return fmt.Errorf("chat %q is outside %s; refusing to read outside study scope", chat, cfg.EnvNames("ALLOWED_CHATS"))
+	return fmt.Errorf("chat %q is outside %s; refusing to read outside study scope", chat, cfg.EnvName("ALLOWED_CHATS"))
 }
 
 func verifyRegisteredReadAccount(ctx context.Context, cfg config.Config, session *mtproto.Session) error {

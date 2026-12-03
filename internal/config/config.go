@@ -54,10 +54,6 @@ const (
 	ModeAccount Mode = "account"
 )
 
-func Load() (Config, error) {
-	return Config{}, fmt.Errorf("profile is required; use main, study, or a registered account name")
-}
-
 func LoadStudy() (Config, error) {
 	return loadMode(ModeStudy, DefaultSessionPath, DefaultStateDir)
 }
@@ -117,59 +113,47 @@ func (c Config) ProfileName() string {
 }
 
 func loadMode(mode Mode, defaultSessionPath string, defaultStateDir string) (Config, error) {
-	appID, err := intFromEnvAny(envKeys(mode, "APP_ID"), 0)
-	if err != nil {
-		return Config{}, err
+	get := func(suffix string) string { return strings.TrimSpace(os.Getenv(envKey(mode, suffix))) }
+	var appID int
+	if raw := get("APP_ID"); raw != "" {
+		id, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("%s must be an integer: %w", envKey(mode, "APP_ID"), err)
+		}
+		appID = id
 	}
-	allowedChatKeys := envKeys(mode, "ALLOWED_CHATS")
-	allowedChatsRaw := firstEnv(allowedChatKeys...)
+	allowedChatsRaw := get("ALLOWED_CHATS")
 	allowedChats := splitList(allowedChatsRaw)
 	if allowedChatsRaw != "" && len(allowedChats) == 0 {
-		return Config{}, fmt.Errorf("%s must contain at least one chat", allowedChatKeys[0])
+		return Config{}, fmt.Errorf("%s must contain at least one chat", envKey(mode, "ALLOWED_CHATS"))
 	}
 	additionalSenders := []DailyAdditionalSender(nil)
 	if mode == ModeMain {
-		additionalSenders, err = parseDailyAdditionalSenders(firstEnv(envKeys(mode, "ADDITIONAL_SENDERS")...))
+		senders, err := parseDailyAdditionalSenders(get("ADDITIONAL_SENDERS"))
 		if err != nil {
-			return Config{}, fmt.Errorf("%s: %w", envKeys(mode, "ADDITIONAL_SENDERS")[0], err)
+			return Config{}, fmt.Errorf("%s: %w", envKey(mode, "ADDITIONAL_SENDERS"), err)
 		}
+		additionalSenders = senders
 	}
 	return Config{
 		Mode:                   mode,
 		AppID:                  appID,
-		AppHash:                firstEnv(envKeys(mode, "APP_HASH")...),
-		Phone:                  firstEnv(envKeys(mode, "PHONE")...),
-		Password:               firstEnv(envKeys(mode, "PASSWORD")...),
-		SessionPath:            defaultString(firstEnv(envKeys(mode, "SESSION_PATH")...), defaultSessionPath),
-		StateDir:               defaultString(firstEnv(envKeys(mode, "STATE_DIR")...), defaultStateDir),
+		AppHash:                get("APP_HASH"),
+		Phone:                  get("PHONE"),
+		Password:               get("PASSWORD"),
+		SessionPath:            defaultString(get("SESSION_PATH"), defaultSessionPath),
+		StateDir:               defaultString(get("STATE_DIR"), defaultStateDir),
 		AllowedChats:           allowedChats,
 		DailyAdditionalSenders: additionalSenders,
 		RPCSpacing:             time.Duration(DefaultRPCSpacingMS) * time.Millisecond,
 	}, nil
 }
 
-func envKeys(mode Mode, suffix string) []string {
-	switch mode {
-	case ModeMain:
-		return []string{
-			"TG_HARVEST_DAILY_" + suffix,
-		}
-	default:
-		return []string{
-			"TG_HARVEST_STUDY_" + suffix,
-		}
+func envKey(mode Mode, suffix string) string {
+	if mode == ModeMain {
+		return "TG_HARVEST_DAILY_" + suffix
 	}
-}
-
-func displayEnvKeys(mode Mode, suffix string) []string {
-	switch mode {
-	case ModeMain:
-		return []string{
-			"TG_HARVEST_DAILY_" + suffix,
-		}
-	default:
-		return envKeys(mode, suffix)
-	}
+	return "TG_HARVEST_STUDY_" + suffix
 }
 
 func (c Config) ValidateLogin() error {
@@ -232,15 +216,7 @@ func (c Config) EnvName(suffix string) string {
 	if c.Mode == ModeAccount {
 		return "API credentials of the account's selected main/study profile"
 	}
-	keys := displayEnvKeys(c.Mode, suffix)
-	return keys[0]
-}
-
-func (c Config) EnvNames(suffix string) string {
-	if c.Mode == ModeAccount {
-		return c.EnvName(suffix)
-	}
-	return strings.Join(displayEnvKeys(c.Mode, suffix), " or ")
+	return envKey(c.Mode, suffix)
 }
 
 func (c Config) LoginCommand() string {
@@ -307,15 +283,6 @@ func parseDailyAdditionalSenders(value string) ([]DailyAdditionalSender, error) 
 	return result, nil
 }
 
-func firstEnv(keys ...string) string {
-	for _, key := range keys {
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
 func splitList(value string) []string {
 	fields := strings.FieldsFunc(value, func(r rune) bool {
 		return r == ',' || r == ';' || r == '\n' || r == '\t' || r == ' '
@@ -339,21 +306,6 @@ func splitList(value string) []string {
 
 func chatKey(value string) string {
 	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(value), "@"))
-}
-
-func intFromEnvAny(keys []string, fallback int) (int, error) {
-	for _, key := range keys {
-		value := strings.TrimSpace(os.Getenv(key))
-		if value == "" {
-			continue
-		}
-		n, err := strconv.Atoi(value)
-		if err != nil {
-			return 0, fmt.Errorf("%s must be an integer: %w", key, err)
-		}
-		return n, nil
-	}
-	return fallback, nil
 }
 
 func resolvePath(root string, value string) string {

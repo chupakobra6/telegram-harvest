@@ -200,12 +200,6 @@ func TestLoadProfileSelectsIsolatedAccountEnv(t *testing.T) {
 	}
 }
 
-func TestLoadRequiresExplicitProfile(t *testing.T) {
-	if _, err := Load(); err == nil {
-		t.Fatalf("expected Load to reject implicit profile")
-	}
-}
-
 func TestLoginCommandAlwaysIncludesProfile(t *testing.T) {
 	main := Config{Mode: ModeMain}
 	if got := main.LoginCommand(); got != "telegram-harvest --profile main login" {
