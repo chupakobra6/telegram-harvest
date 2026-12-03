@@ -60,8 +60,9 @@ func run(args []string, stdin, stdout, stderr *os.File) int {
 		}
 		return 0
 	}
-	if !knownCommand(command) {
-		fmt.Fprintf(stderr, "unknown command: %s\n\n", args[0])
+	handler := profileCommand(command, args[1:], stdin, stdout, stderr)
+	if handler == nil {
+		fmt.Fprintf(stderr, "unknown command: %s\n\n", command)
 		printUsage(stderr)
 		return 2
 	}
@@ -76,190 +77,93 @@ func run(args []string, stdin, stdout, stderr *os.File) int {
 	if err != nil {
 		return printError(stderr, 1, err)
 	}
-	cfg = cfg.WithRoot(projectRoot)
-	includeDailyRuntime := cfg.Mode == config.ModeMain
-	if command == "transcribe-file" {
-		if cfg.Mode != config.ModeMain {
-			return printError(stderr, 1, fmt.Errorf("transcribe-file is supported only for profile main"))
-		}
-		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer cancel()
-		if err := runTranscribeFile(ctx, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
+	if err := handler(cfg.WithRoot(projectRoot)); err != nil {
+		return printError(stderr, 1, err)
 	}
-	client := mtproto.New(cfg)
-
-	switch command {
-	case "print-config":
-		lockPath, err := cfg.RuntimeLockPath()
-		if err != nil {
-			return printError(stderr, 1, err)
-		}
-		printConfig(cfg, lockPath, stdout, includeDailyRuntime)
-		return 0
-	case "doctor":
-		lockPath, err := cfg.RuntimeLockPath()
-		if err != nil {
-			return printError(stderr, 1, err)
-		}
-		printDoctor(cfg, lockPath, stdout, client, includeDailyRuntime)
-		return 0
-	case "login":
-		if err := withRuntimeLock(cfg, func() error {
-			if err := client.Login(context.Background(), stdin, stdout); err != nil {
-				return err
-			}
-			if cfg.Mode != config.ModeAccount {
-				return nil
-			}
-			return client.RunAuthorized(context.Background(), func(ctx context.Context, session *mtproto.Session) error {
-				profile, err := session.SelfProfile(ctx)
-				if err != nil {
-					return fmt.Errorf("identify authorized account: %w", err)
-				}
-				if err := config.BindAccountID(cfg.AccountName, profile.ID); err != nil {
-					return err
-				}
-				fmt.Fprintf(stdout, "account=%s telegram_id=%d bound=true\n", cfg.AccountName, profile.ID)
-				return nil
-			})
-		}); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "send-saved":
-		if err := runSendSaved(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "daily":
-		if cfg.Mode != config.ModeMain {
-			return printError(stderr, 1, fmt.Errorf("daily is supported only for profile main"))
-		}
-		if err := runDaily(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "daily-catchup":
-		if cfg.Mode != config.ModeMain {
-			return printError(stderr, 1, fmt.Errorf("daily-catchup is supported only for profile main"))
-		}
-		if err := runDailyCatchup(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "daily-download-media":
-		if err := runDownloadMedia(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "me":
-		if err := runMe(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "chats":
-		if err := runChats(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "topics":
-		if err := runTopics(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "dump":
-		if err := runDump(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "read-post":
-		if err := runReadPost(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "download-media":
-		if err := runDownloadMedia(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "sync":
-		if err := runSync(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "account-sync":
-		if err := runAccountSync(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "account-folders":
-		if err := runAccountFolders(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "account-organize":
-		if err := runAccountOrganize(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "interview-topic-replace-video":
-		if err := runInterviewTopicReplaceVideo(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "direct-reply":
-		if err := runDirectReply(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "message":
-		if err := runMessage(cfg, client, args[1:], stdout, stderr); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "print-shop-publish":
-		if err := runPrintShopPublish(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "interview-topic-publish":
-		if err := runInterviewTopicPublish(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "interview-topic-update":
-		if err := runInterviewTopicUpdate(cfg, client, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "compact":
-		if err := runCompact(cfg, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	case "agent-view":
-		if err := runAgentView(cfg, args[1:], stdout); err != nil {
-			return printError(stderr, 1, err)
-		}
-		return 0
-	default:
-		fmt.Fprintf(stderr, "unknown command: %s\n\n", args[0])
-		printUsage(stderr)
-		return 2
-	}
+	return 0
 }
 
-func knownCommand(command string) bool {
-	switch command {
-	case "print-config", "doctor", "login", "daily", "daily-catchup", "daily-download-media",
-		"me", "chats", "topics", "dump", "read-post", "download-media", "sync", "account-sync", "account-folders", "account-organize", "interview-topic-update", "interview-topic-publish", "print-shop-publish", "direct-reply", "interview-topic-replace-video", "compact", "agent-view", "transcribe-file", "send-saved", "message":
-		return true
-	default:
-		return false
+func profileCommand(name string, args []string, stdin, stdout *os.File, stderr io.Writer) func(config.Config) error {
+	withClient := func(run func(config.Config, *mtproto.Client, []string, io.Writer) error) func(config.Config) error {
+		return func(cfg config.Config) error { return run(cfg, mtproto.New(cfg), args, stdout) }
 	}
+	mainOnly := func(run func(config.Config) error) func(config.Config) error {
+		return func(cfg config.Config) error {
+			if cfg.Mode != config.ModeMain {
+				return fmt.Errorf("%s is supported only for profile main", name)
+			}
+			return run(cfg)
+		}
+	}
+	return map[string]func(config.Config) error{
+		"print-config": func(cfg config.Config) error {
+			path, err := cfg.RuntimeLockPath()
+			if err != nil {
+				return err
+			}
+			printConfig(cfg, path, stdout, cfg.Mode == config.ModeMain)
+			return nil
+		},
+		"doctor": func(cfg config.Config) error {
+			path, err := cfg.RuntimeLockPath()
+			if err != nil {
+				return err
+			}
+			printDoctor(cfg, path, stdout, mtproto.New(cfg), cfg.Mode == config.ModeMain)
+			return nil
+		},
+		"login":                func(cfg config.Config) error { return runLogin(cfg, stdin, stdout) },
+		"daily":                mainOnly(withClient(runDaily)),
+		"daily-catchup":        mainOnly(withClient(runDailyCatchup)),
+		"daily-download-media": withClient(runDownloadMedia),
+		"transcribe-file": mainOnly(func(config.Config) error {
+			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer cancel()
+			return runTranscribeFile(ctx, args, stdout)
+		}),
+		"send-saved":                    withClient(runSendSaved),
+		"me":                            withClient(runMe),
+		"chats":                         withClient(runChats),
+		"topics":                        withClient(runTopics),
+		"dump":                          withClient(runDump),
+		"read-post":                     withClient(runReadPost),
+		"download-media":                withClient(runDownloadMedia),
+		"sync":                          withClient(runSync),
+		"account-sync":                  withClient(runAccountSync),
+		"account-folders":               withClient(runAccountFolders),
+		"account-organize":              withClient(runAccountOrganize),
+		"interview-topic-replace-video": withClient(runInterviewTopicReplaceVideo),
+		"direct-reply":                  withClient(runDirectReply),
+		"message":                       func(cfg config.Config) error { return runMessage(cfg, mtproto.New(cfg), args, stdout, stderr) },
+		"print-shop-publish":            withClient(runPrintShopPublish),
+		"interview-topic-publish":       withClient(runInterviewTopicPublish),
+		"interview-topic-update":        withClient(runInterviewTopicUpdate),
+		"compact":                       func(cfg config.Config) error { return runCompact(cfg, args, stdout) },
+		"agent-view":                    func(cfg config.Config) error { return runAgentView(cfg, args, stdout) },
+	}[name]
+}
+
+func runLogin(cfg config.Config, stdin, out *os.File) error {
+	client := mtproto.New(cfg)
+	return withRuntimeLock(cfg, func() error {
+		if err := client.Login(context.Background(), stdin, out); err != nil {
+			return err
+		}
+		if cfg.Mode != config.ModeAccount {
+			return nil
+		}
+		return client.RunAuthorized(context.Background(), func(ctx context.Context, session *mtproto.Session) error {
+			profile, err := session.SelfProfile(ctx)
+			if err != nil {
+				return fmt.Errorf("identify authorized account: %w", err)
+			}
+			if err := config.BindAccountID(cfg.AccountName, profile.ID); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "account=%s telegram_id=%d bound=true\n", cfg.AccountName, profile.ID)
+			return nil
+		})
+	})
 }
 
 func runAccountRegistry(args []string, out io.Writer) error {
@@ -341,7 +245,7 @@ func loadProfileConfig(profile string) (config.Config, error) {
 func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "usage: telegram-harvest account add --name <name> --api-profile main|study")
 	fmt.Fprintln(out, "       telegram-harvest account list")
-	fmt.Fprintln(out, "       telegram-harvest --profile main|study|<account-name> <doctor|print-config|login|me|chats|topics|dump|read-post|sync|account-sync|account-folders|account-organize|interview-topic-update|interview-topic-publish|print-shop-publish|direct-reply|interview-topic-replace-video|download-media|compact|agent-view|daily|daily-catchup|daily-download-media|transcribe-file|send-saved|message> [options]")
+	fmt.Fprintln(out, "       telegram-harvest --profile main|study|<account-name> <command> [options]")
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "Harvesting operations are read-only; writes are limited to send-saved, account-organize --apply metadata, interview-topic-update --apply, interview-topic-publish --apply, print-shop-publish --apply, direct-reply --apply, interview-topic-replace-video --apply, and message send/draft --apply")
 	fmt.Fprintln(out, "  --profile main|study|<account-name>  # required account profile")
@@ -354,6 +258,8 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "  transcribe-file --input recording.mp4 --output transcript.txt  # adaptive local production ASR; profile main only")
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "Account and discovery:")
+	fmt.Fprintln(out, "  print-config  # show local configuration; no Telegram connection")
+	fmt.Fprintln(out, "  doctor  # check local configuration and session authorization")
 	fmt.Fprintln(out, "  account add --name work --api-profile main  # register a separate private session and full archive")
 	fmt.Fprintln(out, "  account list  # list registered full-account profiles")
 	fmt.Fprintln(out, "  --profile work login  # enter this account's phone, Telegram code and optional 2FA password")
