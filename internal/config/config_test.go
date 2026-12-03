@@ -111,7 +111,7 @@ func TestLoadMainUsesDailyEnvAndDefaults(t *testing.T) {
 
 func TestLoadMainParsesDailyAdditionalSenders(t *testing.T) {
 	clearTelegramConfigEnv(t)
-	t.Setenv("TG_HARVEST_DAILY_ADDITIONAL_SENDERS", "3740223926:8718303786, 100:200, 3740223926:8718303786")
+	t.Setenv("TG_HARVEST_DAILY_ADDITIONAL_SENDERS", "3100000001:8900000002, 100:200, 3100000001:8900000002")
 
 	cfg, err := LoadMain()
 	if err != nil {
@@ -120,14 +120,14 @@ func TestLoadMainParsesDailyAdditionalSenders(t *testing.T) {
 	if cfg.DailyAdditionalSenderCount() != 2 {
 		t.Fatalf("additional senders = %#v", cfg.DailyAdditionalSenders)
 	}
-	if got := cfg.DailyAdditionalSenders[0]; got.ChatID != 3740223926 || got.SenderID != 8718303786 {
+	if got := cfg.DailyAdditionalSenders[0]; got.ChatID != 3100000001 || got.SenderID != 8900000002 {
 		t.Fatalf("first additional sender = %#v", got)
 	}
 }
 
 func TestLoadMainRejectsInvalidDailyAdditionalSender(t *testing.T) {
 	clearTelegramConfigEnv(t)
-	t.Setenv("TG_HARVEST_DAILY_ADDITIONAL_SENDERS", "3740223926")
+	t.Setenv("TG_HARVEST_DAILY_ADDITIONAL_SENDERS", "3100000001")
 
 	_, err := LoadMain()
 	if err == nil || !strings.Contains(err.Error(), "TG_HARVEST_DAILY_ADDITIONAL_SENDERS") {

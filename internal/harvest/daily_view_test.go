@@ -58,13 +58,13 @@ func TestWriteDailyMarkdownRendersOutgoingTimelineAndTranscripts(t *testing.T) {
 			},
 		},
 		{
-			Chat:      Chat{ID: 3, Display: "Haru 🌸"},
+			Chat:      Chat{ID: 3, Display: "Тестовый диалог 🌸"},
 			MessageID: 30,
 			SourceURL: "https://t.me/c/3/30",
 			Date:      start.Add(11 * time.Hour),
-			Sender:    Sender{ID: 8718303786, Username: "yaminotrackmatebot", Display: "Трекмейт", Bot: true},
+			Sender:    Sender{ID: 8900000002, Username: "fixture_digest_bot", Display: "Тестовый бот", Bot: true},
 			Kind:      "text",
-			Text:      "🌿 Рутина Игоря за четверг",
+			Text:      "🌿 Тестовая сводка за четверг",
 		},
 	}
 	err := WriteDailyMarkdown(DailyMarkdownOptions{
@@ -100,8 +100,8 @@ func TestWriteDailyMarkdownRendersOutgoingTimelineAndTranscripts(t *testing.T) {
 		"- **10:00** в **Work** [#20](https://t.me/c/2/20)",
 		"  **Вложение:** голосовое",
 		"  **Транскрипт:**\n  > Поговорил про итоги дня",
-		"- **11:00**, **Трекмейт** в **Haru 🌸** [#30](https://t.me/c/3/30)",
-		"  > 🌿 Рутина Игоря за четверг",
+		"- **11:00**, **Тестовый бот** в **Тестовый диалог 🌸** [#30](https://t.me/c/3/30)",
+		"  > 🌿 Тестовая сводка за четверг",
 	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("markdown missing %q:\n%s", want, content)

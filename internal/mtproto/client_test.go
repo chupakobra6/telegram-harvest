@@ -100,37 +100,37 @@ func TestHistoryTimeBounds(t *testing.T) {
 func TestDailyAdditionalSenderIsScopedToConfiguredChat(t *testing.T) {
 	opts := harvest.OutgoingRangeOptions{
 		AdditionalSenderIDsByChat: map[int64][]int64{
-			3740223926: {8718303786},
+			3100000001: {8900000002},
 		},
 	}
-	if !dailyAdditionalSenderAllowed(opts, 3740223926, 8718303786) {
+	if !dailyAdditionalSenderAllowed(opts, 3100000001, 8900000002) {
 		t.Fatal("configured sender should be included")
 	}
-	if dailyAdditionalSenderAllowed(opts, 3740223926, 42) {
+	if dailyAdditionalSenderAllowed(opts, 3100000001, 42) {
 		t.Fatal("other sender in configured chat should be excluded")
 	}
-	if dailyAdditionalSenderAllowed(opts, 123, 8718303786) {
+	if dailyAdditionalSenderAllowed(opts, 123, 8900000002) {
 		t.Fatal("configured sender should be excluded from other chats")
 	}
 
 	start := time.Date(2026, 7, 29, 0, 0, 0, 0, time.UTC)
 	opts.Start = start
 	opts.End = start.AddDate(0, 0, 1)
-	target := resolvedTarget{Chat: harvest.Chat{ID: 3740223926, Display: "Haru 🌸"}}
+	target := resolvedTarget{Chat: harvest.Chat{ID: 3100000001, Display: "Тестовый диалог 🌸"}}
 	entities := peer.NewEntities(map[int64]*tg.User{
-		8718303786: {ID: 8718303786, FirstName: "Трекмейт", Bot: true},
+		8900000002: {ID: 8900000002, FirstName: "Тестовый бот", Bot: true},
 		42:         {ID: 42, FirstName: "Другой участник"},
 	}, nil, nil)
 	session := &Session{}
 
-	trackmate, ok := session.normalizeOutgoingDayRecord(&tg.Message{
+	configuredSender, ok := session.normalizeOutgoingDayRecord(&tg.Message{
 		ID:      1,
 		Date:    int(start.Add(time.Hour).Unix()),
-		FromID:  &tg.PeerUser{UserID: 8718303786},
+		FromID:  &tg.PeerUser{UserID: 8900000002},
 		Message: "daily summary",
 	}, target, entities, nil, opts)
-	if !ok || trackmate.Sender.ID != 8718303786 || !trackmate.Sender.Bot {
-		t.Fatalf("Trackmate record was not included: ok=%t record=%+v", ok, trackmate)
+	if !ok || configuredSender.Sender.ID != 8900000002 || !configuredSender.Sender.Bot {
+		t.Fatalf("Configured sender record was not included: ok=%t record=%+v", ok, configuredSender)
 	}
 
 	if _, ok := session.normalizeOutgoingDayRecord(&tg.Message{
@@ -139,7 +139,7 @@ func TestDailyAdditionalSenderIsScopedToConfiguredChat(t *testing.T) {
 		FromID:  &tg.PeerUser{UserID: 42},
 		Message: "not part of daily",
 	}, target, entities, nil, opts); ok {
-		t.Fatal("other Haru participant should be excluded from daily")
+		t.Fatal("other chat participant should be excluded from daily")
 	}
 }
 
@@ -694,16 +694,16 @@ func TestDailyHistoryRejectsNonAdvancingPagination(t *testing.T) {
 	}
 }
 
-func TestCheckpointMinIDKeepsNewTrackmateAndOutgoingMessages(t *testing.T) {
+func TestCheckpointMinIDKeepsConfiguredSenderAndOutgoingMessages(t *testing.T) {
 	start := time.Date(2026, 7, 29, 0, 0, 0, 0, time.UTC)
 	target := resolvedTarget{
-		Chat: harvest.Chat{ID: 3740223926, Type: "supergroup", Display: "Haru 🌸"},
+		Chat: harvest.Chat{ID: 3100000001, Type: "supergroup", Display: "Тестовый диалог 🌸"},
 	}
 	opts := harvest.OutgoingRangeOptions{
 		Start: start,
 		End:   start.AddDate(0, 0, 1),
 		AdditionalSenderIDsByChat: map[int64][]int64{
-			3740223926: {8718303786},
+			3100000001: {8900000002},
 		},
 		History: harvest.HistoryOptions{
 			BatchSize: 100,
@@ -711,16 +711,16 @@ func TestCheckpointMinIDKeepsNewTrackmateAndOutgoingMessages(t *testing.T) {
 		},
 	}
 	messages := []tg.MessageClass{
-		&tg.Message{ID: 13, Date: int(start.Add(3 * time.Hour).Unix()), Out: true, PeerID: &tg.PeerChannel{ChannelID: 3740223926}, Message: "self"},
-		&tg.Message{ID: 12, Date: int(start.Add(2 * time.Hour).Unix()), FromID: &tg.PeerUser{UserID: 8718303786}, PeerID: &tg.PeerChannel{ChannelID: 3740223926}, Message: "trackmate"},
-		&tg.Message{ID: 11, Date: int(start.Add(time.Hour).Unix()), FromID: &tg.PeerUser{UserID: 99}, PeerID: &tg.PeerChannel{ChannelID: 3740223926}, Message: "other"},
-		&tg.Message{ID: 10, Date: int(start.Add(-time.Hour).Unix()), Out: true, PeerID: &tg.PeerChannel{ChannelID: 3740223926}, Message: "already verified"},
+		&tg.Message{ID: 13, Date: int(start.Add(3 * time.Hour).Unix()), Out: true, PeerID: &tg.PeerChannel{ChannelID: 3100000001}, Message: "self"},
+		&tg.Message{ID: 12, Date: int(start.Add(2 * time.Hour).Unix()), FromID: &tg.PeerUser{UserID: 8900000002}, PeerID: &tg.PeerChannel{ChannelID: 3100000001}, Message: "configuredSender"},
+		&tg.Message{ID: 11, Date: int(start.Add(time.Hour).Unix()), FromID: &tg.PeerUser{UserID: 99}, PeerID: &tg.PeerChannel{ChannelID: 3100000001}, Message: "other"},
+		&tg.Message{ID: 10, Date: int(start.Add(-time.Hour).Unix()), Out: true, PeerID: &tg.PeerChannel{ChannelID: 3100000001}, Message: "already verified"},
 	}
 	load := func(context.Context, int, int) (tg.MessagesMessagesClass, error) {
 		return &tg.MessagesMessages{
 			Messages: messages,
 			Users: []tg.UserClass{
-				&tg.User{ID: 8718303786, FirstName: "Trackmate", Bot: true},
+				&tg.User{ID: 8900000002, FirstName: "Configured sender", Bot: true},
 				&tg.User{ID: 99, FirstName: "Other"},
 			},
 		}, nil
@@ -735,8 +735,8 @@ func TestCheckpointMinIDKeepsNewTrackmateAndOutgoingMessages(t *testing.T) {
 	if len(records) != 2 || records[0].MessageID != 12 || records[1].MessageID != 13 {
 		t.Fatalf("checkpoint records = %+v", records)
 	}
-	if records[0].Sender.ID != 8718303786 || !records[0].Sender.Bot {
-		t.Fatalf("Trackmate record lost sender identity: %+v", records[0])
+	if records[0].Sender.ID != 8900000002 || !records[0].Sender.Bot {
+		t.Fatalf("Configured sender record lost sender identity: %+v", records[0])
 	}
 	fullOpts := opts
 	fullOpts.History.MinID = 0
