@@ -66,6 +66,8 @@ type FloodEvent struct {
 	Error     string        `json:"error,omitempty"`
 }
 
+const mainAccountID = int64(1266978055)
+
 type Session struct {
 	client     *telegram.Client
 	raw        *tg.Client

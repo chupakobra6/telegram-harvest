@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	InterviewTopicAccountID = int64(1266978055)
+	InterviewTopicAccountID = mainAccountID
 	InterviewTopicChannelID = int64(2621478426)
 	InterviewTopicID        = 115
 )

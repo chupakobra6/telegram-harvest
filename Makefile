@@ -48,6 +48,7 @@ help:
 	@printf "  make sync PROFILE=study # exhaustive incremental; REFRESH_FROM=YYYY-MM-DD rechecks edits\\n"
 	@printf "  make sync PROFILE=main DOWNLOAD_MEDIA=1 TRANSCRIBE=1 [RETAIN_TRANSCRIPTION_MEDIA=1] [TRANSCRIBE_VIDEO=...] [TRANSCRIPT_DIR=...]\\n"
 	@printf "  make account-sync PROFILE=<account-name> # full account history after login; REFRESH_FROM=YYYY-MM-DD rechecks edits\\n"
+	@printf "  bin/telegram-harvest --profile main arina-webview -- /absolute/consumer [args...] # direct local stdin handoff\\n"
 	@printf "  make account-folders PROFILE=<account-name> # read sanitized folder filters\\n"
 	@printf "  make account-organize PROFILE=<account-name> MANIFEST=/private/review.json [APPLY=1] # dry-run; Отработка + archive or restore\\n"
 	@printf "  make interview-topic-update PROFILE=main MANIFEST=/private/review.json [APPLY=1] # own edits and two backed-up ZIP removals in fixed topic\\n"

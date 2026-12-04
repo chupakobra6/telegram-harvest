@@ -123,6 +123,7 @@ func profileCommand(name string, args []string, stdin, stdout *os.File, stderr i
 		}),
 		"send-saved":                    withClient(runSendSaved),
 		"me":                            withClient(runMe),
+		"arina-webview":                 mainOnly(withClient(runArinaWebView)),
 		"chats":                         withClient(runChats),
 		"topics":                        withClient(runTopics),
 		"dump":                          withClient(runDump),
@@ -212,6 +213,8 @@ func extractProfileArg(args []string) (string, []string, error) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
+		case arg == "--":
+			return profile, append(result, args[i:]...), nil
 		case arg == "--profile" || arg == "-profile":
 			if i+1 >= len(args) {
 				return "", nil, fmt.Errorf("%s requires a value", arg)
@@ -264,6 +267,7 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "  account list  # list registered full-account profiles")
 	fmt.Fprintln(out, "  --profile work login  # enter this account's phone, Telegram code and optional 2FA password")
 	fmt.Fprintln(out, "  me [--json]")
+	fmt.Fprintln(out, "  arina-webview -- /absolute/consumer [args...]  # main only; verified bot menu, credential on consumer stdin")
 	fmt.Fprintln(out, "  chats [--all | --limit 300] --query вшэ [--json]  # output is filtered by the study allowlist when set")
 	fmt.Fprintln(out, "  topics --chat <allowed-id-or-username> --limit 200 [--json]")
 	fmt.Fprintln(out, "  account-sync  # registered accounts only; resume/update all available dialogs")
