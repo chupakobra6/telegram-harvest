@@ -258,7 +258,7 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "  daily-catchup [--from YYYY-MM-DD] [--report-dir reports/daily] [--download-media=false] [--transcribe-video phone|all|off]")
 	fmt.Fprintln(out, "  daily-catchup --recap [--from RFC3339] [--to RFC3339] | --recap --confirm-recap ID --delivery-ref CHAT_RESULT")
 	fmt.Fprintln(out, "  daily-download-media --chat <id-or-username> --message-id 123 --index 1 [--out-dir media-manual]")
-	fmt.Fprintln(out, "  transcribe-file --input recording.mp4 --output transcript.txt  # adaptive local production ASR; profile main only")
+	fmt.Fprintln(out, "  transcribe-file --input recording.mp4 --output transcript.txt [--require-full-speech-coverage]  # local ASR; main only")
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "Account and discovery:")
 	fmt.Fprintln(out, "  print-config  # show local configuration; no Telegram connection")
@@ -2408,6 +2408,7 @@ const (
 	transcribeValidationTranscribed  = "transcribed"
 	transcribeValidationNoSpeech     = "no-speech"
 	transcribeValidationCoverage     = "coverage-validated"
+	transcribeValidationFullCoverage = "full-speech-coverage-validated"
 )
 
 type transcribeFileResponse struct {
@@ -2439,6 +2440,7 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 	inputPath := fs.String("input", "", "local audio or video input path")
 	outputPath := fs.String("output", "", "plain UTF-8 transcript output path")
 	check := fs.Bool("check", false, "validate the configured production ASR runtime and exit")
+	requireFullSpeech := fs.Bool("require-full-speech-coverage", false, "require timestamped transcript coverage of every detected speech interval")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -2453,6 +2455,7 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 		defaults.FFmpegCommand,
 		nil,
 	)
+	opts.RequireFullSpeechCoverage = *requireFullSpeech
 	if err := opts.ValidateRuntime(); err != nil {
 		return fmt.Errorf("production ASR runtime: %w", err)
 	}
@@ -2501,6 +2504,13 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 			return fmt.Errorf("adaptive long-form result did not prove trailing speech coverage")
 		}
 		validationStatus = transcribeValidationCoverage
+	}
+	if *requireFullSpeech {
+		if !speechDetected || strings.TrimSpace(result.Text) == "" || result.Diagnostics == nil ||
+			!result.Diagnostics.FullSpeechCoverageValidated || result.Diagnostics.SourceAudioDurationSeconds <= 0 {
+			return fmt.Errorf("adaptive result did not prove full speech coverage")
+		}
+		validationStatus = transcribeValidationFullCoverage
 	}
 	inference := result.ASRDuration - result.SpeechGateDuration - result.LongFormPreparationDuration
 	if inference < 0 {

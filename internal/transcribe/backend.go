@@ -44,16 +44,17 @@ const (
 // It is used in timing reports and transcript cache keys, so fields must
 // describe everything that can materially change a transcript.
 type Descriptor struct {
-	Backend      string                       `json:"backend"`
-	Accelerator  string                       `json:"accelerator"`
-	Model        string                       `json:"model"`
-	Language     string                       `json:"language,omitempty"`
-	Quantization string                       `json:"quantization,omitempty"`
-	Threads      int                          `json:"threads,omitempty"`
-	Decode       *WhisperDecodeDescriptor     `json:"decode,omitempty"`
-	SpeechGate   *WhisperSpeechGateDescriptor `json:"speech_gate,omitempty"`
-	Adaptive     *WhisperAdaptiveDescriptor   `json:"adaptive,omitempty"`
-	PostFilter   string                       `json:"post_filter,omitempty"`
+	Backend                  string                       `json:"backend"`
+	Accelerator              string                       `json:"accelerator"`
+	Model                    string                       `json:"model"`
+	Language                 string                       `json:"language,omitempty"`
+	Quantization             string                       `json:"quantization,omitempty"`
+	Threads                  int                          `json:"threads,omitempty"`
+	Decode                   *WhisperDecodeDescriptor     `json:"decode,omitempty"`
+	SpeechGate               *WhisperSpeechGateDescriptor `json:"speech_gate,omitempty"`
+	Adaptive                 *WhisperAdaptiveDescriptor   `json:"adaptive,omitempty"`
+	PostFilter               string                       `json:"post_filter,omitempty"`
+	FullSpeechCoveragePolicy string                       `json:"full_speech_coverage_policy,omitempty"`
 }
 
 // WhisperDecodeOptions is intentionally retained as a benchmark-level
@@ -167,6 +168,7 @@ type Diagnostics struct {
 	TrailingSpeechCoverageGapSeconds  float64  `json:"trailing_speech_coverage_gap_seconds"`
 	TrailingCoverageToleranceSeconds  float64  `json:"trailing_coverage_tolerance_seconds,omitempty"`
 	CoverageValidated                 bool     `json:"coverage_validated,omitempty"`
+	FullSpeechCoverageValidated       bool     `json:"full_speech_coverage_validated,omitempty"`
 	TailRecoveryApplied               bool     `json:"tail_recovery_applied,omitempty"`
 	IsolatedTailRecovery              bool     `json:"isolated_tail_recovery,omitempty"`
 	TailRecoveryOffsetSeconds         float64  `json:"tail_recovery_offset_seconds,omitempty"`
@@ -183,6 +185,7 @@ type Diagnostics struct {
 	MaximumTokenBlockRepetitions      int      `json:"maximum_token_block_repetitions,omitempty"`
 	MaximumRepeatedTokenSpan          int      `json:"maximum_repeated_token_span,omitempty"`
 	RemovedTerminalHallucinations     []string `json:"removed_terminal_hallucinations,omitempty"`
+	RemovedUnsupportedHallucinations  []string `json:"removed_unsupported_hallucinations,omitempty"`
 }
 
 // ProductionOptions is the only ASR profile used by product commands. Paths
@@ -241,6 +244,9 @@ func (o Options) Descriptor() Descriptor {
 		adaptive := o.WhisperAdaptive.normalized()
 		descriptor.Adaptive = &adaptive
 	}
+	if o.RequireFullSpeechCoverage {
+		descriptor.FullSpeechCoveragePolicy = fullSpeechCoveragePolicy
+	}
 	return descriptor
 }
 
@@ -286,6 +292,9 @@ func (o Options) Validate() error {
 	}
 	if err := o.WhisperAdaptive.validate(o); err != nil {
 		return err
+	}
+	if o.RequireFullSpeechCoverage && (!o.WhisperAdaptive.Enabled || !o.WhisperSpeechGate.Enabled) {
+		return fmt.Errorf("full speech coverage requires the adaptive decode and Silero speech gate")
 	}
 	if o.productionProfile && o.WhisperSpeechGate.Enabled && filepath.Base(filepath.Clean(o.WhisperSpeechGate.ModelPath)) != ProductionSpeechGateFile {
 		return fmt.Errorf("production whisper speech-gate model must be %s", ProductionSpeechGateFile)

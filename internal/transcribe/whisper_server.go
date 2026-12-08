@@ -36,6 +36,7 @@ const (
 	adaptiveRouteLeadingSilence = "leading-silence-threshold"
 	adaptiveRouteNoSpeech       = "no-speech"
 	adaptiveRoutePolicyDisabled = "adaptive-disabled"
+	adaptiveRouteFullCoverage   = "full-speech-coverage-required"
 	adaptiveStrategyNoSpeech    = "no-speech"
 )
 
@@ -125,6 +126,7 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 	var leadingSpeechOffset float64
 	var lastDetectedSpeechEnd float64
 	var firstDetectedSpeechStart float64
+	var sourceSpeech []vadSpeechSegment
 	speechDetected := true
 	strategy := whisperShortFormStrategy
 	routeReason := adaptiveRoutePolicyDisabled
@@ -142,6 +144,7 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 		leadingSpeechOffset = prepared.leadingSpeechOffset
 		lastDetectedSpeechEnd = prepared.lastSpeechEnd
 		firstDetectedSpeechStart = prepared.firstSpeechStart
+		sourceSpeech = prepared.sourceSpeech
 		wavPath = prepared.path
 		wavBytes = fileSize(wavPath)
 		gatePassed := speechDetected
@@ -162,6 +165,9 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 	observeASRStage(r.opts, speechGateDuration)
 	observeASRStage(r.opts, longFormPreparationDuration)
 	if !speechDetected {
+		if r.opts.RequireFullSpeechCoverage {
+			return Result{}, fmt.Errorf("full speech coverage could not be verified: no speech detected")
+		}
 		if err := os.WriteFile(outputPath, nil, 0o600); err != nil {
 			return Result{}, fmt.Errorf("write empty speech-gated transcript: %w", err)
 		}
@@ -199,7 +205,7 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 	var text string
 	var inferenceDiagnostics *Diagnostics
 	if strategy == whisperLongFormStrategy {
-		text, inferenceDiagnostics, err = r.inferLongFormLocked(ctx, wavPath, lastDetectedSpeechEnd, false)
+		text, inferenceDiagnostics, err = r.inferLongFormLocked(ctx, wavPath, lastDetectedSpeechEnd, false, sourceSpeech, leadingSpeechOffset)
 	} else {
 		var recovered bool
 		text, inferenceDiagnostics, recovered, err = r.inferShortWithLoopRecoveryLocked(ctx, wavPath, firstDetectedSpeechStart, lastDetectedSpeechEnd)
@@ -224,9 +230,13 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 		diagnostics.MaximumTokenBlockRepetitions = repetition.Repetitions
 		diagnostics.MaximumRepeatedTokenSpan = repetition.SpanTokens
 	}
-	var removed []string
-	text, removed = stripWhisperTerminalHallucinations(text)
-	diagnostics.RemovedTerminalHallucinations = append(diagnostics.RemovedTerminalHallucinations, removed...)
+	if !r.opts.RequireFullSpeechCoverage {
+		var removed []string
+		text, removed = stripWhisperTerminalHallucinations(text)
+		diagnostics.RemovedTerminalHallucinations = append(diagnostics.RemovedTerminalHallucinations, removed...)
+	} else if !diagnostics.FullSpeechCoverageValidated {
+		return Result{}, fmt.Errorf("full speech coverage could not be verified")
+	}
 	if err := os.WriteFile(outputPath, []byte(text), 0o600); err != nil {
 		return Result{}, fmt.Errorf("write transcript: %w", err)
 	}
@@ -263,7 +273,7 @@ func (r *WhisperServerRunner) inferShortWithLoopRecoveryLocked(ctx context.Conte
 	if lastSpeechEnd <= 0 || firstSpeechStart < 0 || firstSpeechStart >= lastSpeechEnd {
 		return "", nil, false, fmt.Errorf("whisper.cpp short-form returned an extreme repetition loop; speech bounds unavailable for recovery")
 	}
-	text, diagnostics, err = r.inferLongFormLocked(ctx, wavPath, lastSpeechEnd, true)
+	text, diagnostics, err = r.inferLongFormLocked(ctx, wavPath, lastSpeechEnd, true, nil, 0)
 	if err != nil {
 		return "", nil, false, fmt.Errorf("whisper.cpp short-form repetition recovery failed: %w", err)
 	}
@@ -279,7 +289,7 @@ func observeASRStage(opts Options, duration time.Duration) {
 	}
 }
 
-func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath string, lastDetectedSpeechEnd float64, strictRecovery bool) (string, *Diagnostics, error) {
+func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath string, lastDetectedSpeechEnd float64, strictRecovery bool, sourceSpeech []vadSpeechSegment, leadingOffset float64) (string, *Diagnostics, error) {
 	duration := wavPCM16MonoDuration(fileSize(wavPath))
 	if duration <= 0 {
 		return "", nil, fmt.Errorf("adaptive long-form inference received empty audio")
@@ -385,6 +395,21 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	diagnostics.RepetitionValidated = !repetition.Extreme
 	if repetition.Extreme {
 		return "", nil, fmt.Errorf("whisper.cpp long-form returned an extreme repetition loop: block=%d tokens repetitions=%d span=%d tokens", repetition.BlockTokens, repetition.Repetitions, repetition.SpanTokens)
+	}
+	if r.opts.RequireFullSpeechCoverage {
+		filtered, timed, removed, err := verifyTimedTranscript(decoded, text, sourceSpeech, leadingOffset, duration)
+		if err == nil {
+			err = validateFullSpeechCoverage(sourceSpeech, timed)
+		}
+		if err != nil {
+			return "", nil, fmt.Errorf("full speech coverage could not be verified: %w", err)
+		}
+		text = filtered
+		diagnostics.FirstSegmentStartSeconds = timed[0].start - leadingOffset
+		diagnostics.LastSegmentEndSeconds = timed[len(timed)-1].end - leadingOffset
+		diagnostics.TrailingSpeechCoverageGapSeconds = math.Max(0, lastDetectedSpeechEnd-diagnostics.LastSegmentEndSeconds)
+		diagnostics.RemovedUnsupportedHallucinations = removed
+		diagnostics.FullSpeechCoverageValidated = true
 	}
 	return text, diagnostics, nil
 }
@@ -577,6 +602,7 @@ type adaptiveAudioPreparation struct {
 	leadingSpeechOffset         float64
 	lastSpeechEnd               float64
 	firstSpeechStart            float64
+	sourceSpeech                []vadSpeechSegment
 	speechGateDuration          time.Duration
 	longFormPreparationDuration time.Duration
 	cleanup                     func()
@@ -603,7 +629,7 @@ func prepareAdaptiveWAV(ctx context.Context, opts Options, wavPath, tempDir stri
 		routeReason: adaptiveRouteShortMedia,
 		cleanup:     func() {},
 	}
-	if duration >= settings.LongMediaSeconds {
+	if !opts.RequireFullSpeechCoverage && duration >= settings.LongMediaSeconds {
 		started := time.Now()
 		prepared, err := prepareLongFormWAV(ctx, opts, wavPath, tempDir, duration)
 		base.longFormPreparationDuration = time.Since(started)
@@ -624,7 +650,14 @@ func prepareAdaptiveWAV(ctx context.Context, opts Options, wavPath, tempDir stri
 	}
 
 	gateStarted := time.Now()
-	segments, err := runWhisperSpeechGate(ctx, opts, wavPath)
+	var segments []vadSpeechSegment
+	var err error
+	if opts.RequireFullSpeechCoverage {
+		segments, err = scanAllSpeech(ctx, opts, wavPath, tempDir, duration)
+		base.sourceSpeech = segments
+	} else {
+		segments, err = runWhisperSpeechGate(ctx, opts, wavPath)
+	}
 	base.speechGateDuration = time.Since(gateStarted)
 	if err != nil {
 		return adaptiveAudioPreparation{}, err
@@ -637,6 +670,9 @@ func prepareAdaptiveWAV(ctx context.Context, opts Options, wavPath, tempDir stri
 	firstSpeech := segments[0].start
 	lastSpeech := segments[len(segments)-1].end
 	base.strategy, base.routeReason = selectAdaptiveRoute(settings, duration, firstSpeech, true)
+	if opts.RequireFullSpeechCoverage {
+		base.strategy, base.routeReason = whisperLongFormStrategy, adaptiveRouteFullCoverage
+	}
 	if base.strategy == whisperShortFormStrategy {
 		base.firstSpeechStart = firstSpeech
 		base.lastSpeechEnd = lastSpeech
@@ -775,6 +811,12 @@ func probeSpeechWindow(ctx context.Context, opts Options, wavPath, tempDir strin
 	if err := extractASRWAVRange(ctx, opts, wavPath, chunkPath, offset, duration); err != nil {
 		return nil, err
 	}
+	if opts.RequireFullSpeechCoverage {
+		actual := wavPCM16MonoDuration(fileSize(chunkPath))
+		if actual <= 0 || math.Abs(actual-duration) > speechScanDurationToleranceSeconds {
+			return nil, fmt.Errorf("speech-boundary probe received %.3fs of %.3fs requested audio", actual, duration)
+		}
+	}
 	segments, err := runSpeechProbe(ctx, opts, chunkPath)
 	if err != nil {
 		return nil, err
@@ -806,12 +848,17 @@ func extractASRWAVRange(ctx context.Context, opts Options, inputPath, outputPath
 	}
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-y",
+	}
+	if opts.RequireFullSpeechCoverage {
+		args = append(args, "-xerror", "-err_detect", "explode")
+	}
+	args = append(args,
 		"-ss", strconv.FormatFloat(offset, 'f', 3, 64),
 		"-t", strconv.FormatFloat(duration, 'f', 3, 64),
 		"-i", inputPath,
 		"-ac", "1", "-ar", "16000", "-sample_fmt", "s16",
 		outputPath,
-	}
+	)
 	if output, err := exec.CommandContext(ctx, ffmpegCommand, args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("prepare ASR audio range: %w: %s", err, trimDetail(string(output)))
 	}

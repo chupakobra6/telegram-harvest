@@ -17,17 +17,18 @@ import (
 const DefaultFFmpegCommand = "ffmpeg"
 
 type Options struct {
-	WhisperCommand    string
-	WhisperModelPath  string
-	WhisperThreads    int
-	WhisperDecode     WhisperDecodeOptions
-	WhisperSpeechGate WhisperSpeechGateOptions
-	WhisperAdaptive   WhisperAdaptiveOptions
-	Language          string
-	Environment       map[string]string
-	FFmpegCommand     string
-	StageTiming       stages.Observer
-	productionProfile bool
+	WhisperCommand            string
+	WhisperModelPath          string
+	WhisperThreads            int
+	WhisperDecode             WhisperDecodeOptions
+	WhisperSpeechGate         WhisperSpeechGateOptions
+	WhisperAdaptive           WhisperAdaptiveOptions
+	RequireFullSpeechCoverage bool
+	Language                  string
+	Environment               map[string]string
+	FFmpegCommand             string
+	StageTiming               stages.Observer
+	productionProfile         bool
 }
 
 type ManagedRunner interface {
@@ -118,15 +119,25 @@ func convertToASRWAV(ctx context.Context, opts Options, inputPath string, output
 		"-hide_banner",
 		"-loglevel", "error",
 		"-y",
+	}
+	if opts.RequireFullSpeechCoverage {
+		args = append(args, "-xerror", "-err_detect", "explode")
+	}
+	args = append(args,
 		"-i", inputPath,
 		"-ac", "1",
 		"-ar", "16000",
 		"-sample_fmt", "s16",
 		wavPath,
-	}
-	if output, err := exec.CommandContext(ctx, ffmpegCommand, args...).CombinedOutput(); err != nil {
+	)
+	output, err := exec.CommandContext(ctx, ffmpegCommand, args...).CombinedOutput()
+	if err != nil {
 		cleanup()
 		return "", func() {}, fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	if opts.RequireFullSpeechCoverage && strings.TrimSpace(string(output)) != "" {
+		cleanup()
+		return "", func() {}, fmt.Errorf("ffmpeg reported an audio decode error: %s", trimDetail(string(output)))
 	}
 	return wavPath, cleanup, nil
 }

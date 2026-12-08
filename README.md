@@ -544,7 +544,7 @@ Downloader выбирает chunk concurrency автоматически по р
 
 При остановке локального `whisper-server` сбор захваченного вывода ограничен двумя секундами после выхода серверного процесса, даже если его оболочка оставила открытые дескрипторы.
 
-Канонический production backend — `whisper.cpp large-v3-turbo q5_0 + Metal`, четыре CPU helper threads и `beam_size=5`. Telegram, локальный `transcribe-file` и OBS используют один публичный `adaptive-media-v2`: режим выбирает Harvest после фактического WAV и Silero bounds. CLI позволяет менять только локальные пути к server/model/gate/ffmpeg и включать или выключать транскрибацию.
+Канонический production backend — `whisper.cpp large-v3-turbo q5_0 + Metal`, четыре CPU helper threads и `beam_size=5`. Telegram, локальный `transcribe-file` и OBS используют один публичный `adaptive-media-v2`: режим выбирает Harvest после фактического WAV и Silero bounds. CLI позволяет менять локальные пути к server/model/gate/ffmpeg, включать или выключать транскрибацию и для локального файла потребовать строгую проверку покрытия речи.
 
 Тот же production-профиль доступен локальным автоматизациям без Telegram RPC:
 
@@ -556,11 +556,17 @@ bin/telegram-harvest --profile main transcribe-file \
 
 Команда пишет plain UTF-8 transcript в `--output`, а в stdout — ASR contract v4 с `profile_id=adaptive-media-v2`, `validation_status`, выбранными `strategy`/`route_reason`, backend descriptor, diagnostics и timings. `transcribe-file --check` проверяет runtime/model paths без обработки медиа и возвращает `runtime-ready`. OBS доверяет только этому публичному контракту; Whisper, VAD, Metal/decode, language/prompt и post-filter настраиваются только в `internal/transcribe`.
 
+Флаг `--require-full-speech-coverage` (в Makefile – `REQUIRE_FULL_SPEECH_COVERAGE=1`) требует декодирования аудио без ошибок и включает распознавание с метками времени даже для короткого файла. Silero проверяет весь исходный WAV перекрывающимися окнами. Содержательные сегменты итогового текста должны покрывать хотя бы половину каждого интервала Silero, оставляя не более 0,75 секунды непокрытой речи суммарно на интервал. В обратную сторону каждый сегмент текста должен пересекаться с найденной речью. Если суммарная пауза длиннее 1,5 секунды, речь должна занимать не менее 60% сегмента; непрерывная пауза длиннее 1,5 секунды не проходит проверку.
+
+Если известная шаблонная строка, например титры субтитров, занимает отдельный сегмент целиком вне найденной речи, Harvest удаляет этот сегмент и проверяет оставшийся текст. Если титры смешаны с другим текстом или совпадают по времени с найденной речью, результат отклоняется. Удалённый постфильтром текст не засчитывается. Отсутствие речи, неполное покрытие или невозможность связать итоговый текст с метками времени не публикуют новый файл и не возвращают успешную квитанцию. Обычная обработка Telegram и локальных файлов без флага не меняется.
+
 ### Проверка локальной расшифровки
 
 После успешного кода выхода проверь статус до решения о повторе. Короткий результат возвращает `transcribed`, проверенный результат с метками времени – `coverage-validated`, отсутствие речи – `no-speech` с пустым файлом. Если задача требует расшифровку речи, сверь соответствующий статус и непустой `--output`. Для контроля конкретного фрагмента прочитай его в этом файле.
 
-Сохрани stdout во временный приватный файл `$receipt` и выведи только квитанцию. Поле `total_ns` содержит общую длительность обработки в наносекундах. Поля `diagnostics` могут отсутствовать в коротком режиме. Удали временный JSON после проверки.
+С флагом строгой проверки принимай только `full-speech-coverage-validated`, `speech_detected=true`, непустой `--output` и положительное `diagnostics.source_audio_duration_seconds` (длительность исходного WAV до обрезки тишины). Этот статус подтверждает покрытие обнаруженной речи метками времени, но не распознавание каждого слова, полноту исходного контейнера или пригодность других аудиодорожек. Проверка записи перед удалением остаётся у вызывающей программы.
+
+Сохрани stdout во временный приватный файл `$receipt` и выведи только квитанцию. Поле `total` содержит общую длительность обработки в наносекундах. Поля `diagnostics` могут отсутствовать в коротком режиме. Удали временный JSON после проверки.
 
 ```bash
 jq -ce 'select(.status == "ok" and .contract_version == 4 and
@@ -568,6 +574,17 @@ jq -ce 'select(.status == "ok" and .contract_version == 4 and
   | {validation_status, strategy, route_reason, speech_detected,
      source_audio_duration_seconds: .diagnostics.source_audio_duration_seconds,
      trailing_speech_coverage: .diagnostics.coverage_validated,
+     total_ns: .total}' "$receipt"
+```
+
+Для строгой проверки используй отдельное условие:
+
+```bash
+jq -ce 'select(.status == "ok" and .contract_version == 4 and
+  .profile_id == "adaptive-media-v2" and .validation_status == "full-speech-coverage-validated" and
+  .speech_detected == true and .diagnostics.source_audio_duration_seconds > 0)
+  | {validation_status, speech_detected,
+     source_audio_duration_seconds: .diagnostics.source_audio_duration_seconds,
      total_ns: .total}' "$receipt"
 ```
 

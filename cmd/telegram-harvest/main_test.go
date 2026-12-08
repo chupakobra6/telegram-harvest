@@ -216,6 +216,20 @@ func TestRunTranscribeFileCheckUsesProductionRuntime(t *testing.T) {
 		response.Backend.Adaptive.RoutingPolicy == "" || response.Backend.Adaptive.RussianInitialPrompt == "" {
 		t.Fatalf("adaptive production policy missing: %+v", response.Backend)
 	}
+	if response.Backend.FullSpeechCoveragePolicy != "" {
+		t.Fatalf("full speech coverage should be opt-in: %+v", response.Backend)
+	}
+
+	code, stdout, stderr = runCommand(t, []string{"--profile", "main", "transcribe-file", "--check", "--require-full-speech-coverage"}, env)
+	if code != 0 {
+		t.Fatalf("strict check code=%d stderr=%s", code, stderr)
+	}
+	if err := json.Unmarshal([]byte(stdout), &response); err != nil {
+		t.Fatalf("decode strict response: %v\n%s", err, stdout)
+	}
+	if response.ValidationStatus != transcribeValidationRuntimeReady || response.Backend.FullSpeechCoveragePolicy == "" {
+		t.Fatalf("unexpected strict check response: %+v", response)
+	}
 }
 
 func TestRunTranscribeFileRejectsRemovedTrustedLongFormMode(t *testing.T) {
