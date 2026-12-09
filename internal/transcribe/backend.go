@@ -169,6 +169,7 @@ type Diagnostics struct {
 	TrailingCoverageToleranceSeconds  float64  `json:"trailing_coverage_tolerance_seconds,omitempty"`
 	CoverageValidated                 bool     `json:"coverage_validated,omitempty"`
 	FullSpeechCoverageValidated       bool     `json:"full_speech_coverage_validated,omitempty"`
+	SpeechCoverageUnconfirmed         bool     `json:"speech_coverage_unconfirmed,omitempty"`
 	TailRecoveryApplied               bool     `json:"tail_recovery_applied,omitempty"`
 	IsolatedTailRecovery              bool     `json:"isolated_tail_recovery,omitempty"`
 	TailRecoveryOffsetSeconds         float64  `json:"tail_recovery_offset_seconds,omitempty"`
@@ -245,8 +246,11 @@ func (o Options) Descriptor() Descriptor {
 		adaptive := o.WhisperAdaptive.normalized()
 		descriptor.Adaptive = &adaptive
 	}
-	if o.RequireFullSpeechCoverage {
+	if o.checksFullSpeechCoverage() {
 		descriptor.FullSpeechCoveragePolicy = fullSpeechCoveragePolicy
+	}
+	if o.ReportFullSpeechCoverage {
+		descriptor.FullSpeechCoveragePolicy += "+annotated-draft-v1"
 	}
 	return descriptor
 }
@@ -294,7 +298,10 @@ func (o Options) Validate() error {
 	if err := o.WhisperAdaptive.validate(o); err != nil {
 		return err
 	}
-	if o.RequireFullSpeechCoverage && (!o.WhisperAdaptive.Enabled || !o.WhisperSpeechGate.Enabled) {
+	if o.RequireFullSpeechCoverage && o.ReportFullSpeechCoverage {
+		return fmt.Errorf("full speech coverage modes are mutually exclusive")
+	}
+	if o.checksFullSpeechCoverage() && (!o.WhisperAdaptive.Enabled || !o.WhisperSpeechGate.Enabled) {
 		return fmt.Errorf("full speech coverage requires the adaptive decode and Silero speech gate")
 	}
 	if o.productionProfile && o.WhisperSpeechGate.Enabled && filepath.Base(filepath.Clean(o.WhisperSpeechGate.ModelPath)) != ProductionSpeechGateFile {

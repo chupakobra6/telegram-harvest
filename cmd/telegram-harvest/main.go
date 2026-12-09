@@ -258,7 +258,7 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "  daily-catchup [--from YYYY-MM-DD] [--report-dir reports/daily] [--download-media=false] [--transcribe-video phone|all|off]")
 	fmt.Fprintln(out, "  daily-catchup --recap [--from RFC3339] [--to RFC3339] | --recap --confirm-recap ID --delivery-ref CHAT_RESULT")
 	fmt.Fprintln(out, "  daily-download-media --chat <id-or-username> --message-id 123 --index 1 [--out-dir media-manual]")
-	fmt.Fprintln(out, "  transcribe-file --input recording.mp4 --output transcript.txt [--require-full-speech-coverage]  # local ASR; main only")
+	fmt.Fprintln(out, "  transcribe-file --input recording.mp4 --output transcript.txt [--require-full-speech-coverage|--report-full-speech-coverage]  # local ASR; main only")
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "Account and discovery:")
 	fmt.Fprintln(out, "  print-config  # show local configuration; no Telegram connection")
@@ -2409,6 +2409,7 @@ const (
 	transcribeValidationNoSpeech     = "no-speech"
 	transcribeValidationCoverage     = "coverage-validated"
 	transcribeValidationFullCoverage = "full-speech-coverage-validated"
+	transcribeValidationUnconfirmed  = "speech-coverage-unconfirmed"
 )
 
 type transcribeFileResponse struct {
@@ -2441,11 +2442,15 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 	outputPath := fs.String("output", "", "plain UTF-8 transcript output path")
 	check := fs.Bool("check", false, "validate the configured production ASR runtime and exit")
 	requireFullSpeech := fs.Bool("require-full-speech-coverage", false, "require timestamped transcript coverage of every detected speech interval")
+	reportFullSpeech := fs.Bool("report-full-speech-coverage", false, "check full speech coverage and annotate uncertain parts of a usable transcript")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("transcribe-file takes no positional arguments")
+	}
+	if *requireFullSpeech && *reportFullSpeech {
+		return fmt.Errorf("--require-full-speech-coverage and --report-full-speech-coverage are mutually exclusive")
 	}
 	defaults := dailyRuntimeDefaults()
 	opts := transcribe.ProductionOptions(
@@ -2456,6 +2461,7 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 		nil,
 	)
 	opts.RequireFullSpeechCoverage = *requireFullSpeech
+	opts.ReportFullSpeechCoverage = *reportFullSpeech
 	if err := opts.ValidateRuntime(); err != nil {
 		return fmt.Errorf("production ASR runtime: %w", err)
 	}
@@ -2490,7 +2496,18 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return fmt.Errorf("transcribe input must be a non-empty regular file")
 	}
-	result, err := transcribe.RunDetailed(ctx, opts, inputAbs, outputAbs)
+	transcriptPath := outputAbs
+	if *reportFullSpeech {
+		if err := os.MkdirAll(filepath.Dir(outputAbs), 0o700); err != nil {
+			return fmt.Errorf("prepare transcript dir: %w", err)
+		}
+		transcriptPath, err = createAtomicTextPath(outputAbs)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(transcriptPath)
+	}
+	result, err := transcribe.RunDetailed(ctx, opts, inputAbs, transcriptPath)
 	if err != nil {
 		return err
 	}
@@ -2499,22 +2516,36 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 	if !speechDetected {
 		validationStatus = transcribeValidationNoSpeech
 	}
-	if result.Strategy == transcribe.StrategyLongForm {
+	if *requireFullSpeech || *reportFullSpeech {
+		if !speechDetected || strings.TrimSpace(result.Text) == "" || result.Diagnostics == nil ||
+			result.Diagnostics.SourceAudioDurationSeconds <= 0 {
+			return fmt.Errorf("adaptive result did not produce a usable timestamped transcript")
+		}
+		switch {
+		case result.Diagnostics.FullSpeechCoverageValidated:
+			validationStatus = transcribeValidationFullCoverage
+		case *reportFullSpeech && result.Diagnostics.SpeechCoverageUnconfirmed:
+			validationStatus = transcribeValidationUnconfirmed
+		default:
+			return fmt.Errorf("adaptive result did not prove full speech coverage")
+		}
+	} else if result.Strategy == transcribe.StrategyLongForm {
 		if result.Diagnostics == nil || !result.Diagnostics.CoverageValidated {
 			return fmt.Errorf("adaptive long-form result did not prove trailing speech coverage")
 		}
 		validationStatus = transcribeValidationCoverage
 	}
-	if *requireFullSpeech {
-		if !speechDetected || strings.TrimSpace(result.Text) == "" || result.Diagnostics == nil ||
-			!result.Diagnostics.FullSpeechCoverageValidated || result.Diagnostics.SourceAudioDurationSeconds <= 0 {
-			return fmt.Errorf("adaptive result did not prove full speech coverage")
-		}
-		validationStatus = transcribeValidationFullCoverage
-	}
 	inference := result.ASRDuration - result.SpeechGateDuration - result.LongFormPreparationDuration
 	if inference < 0 {
 		inference = 0
+	}
+	if *reportFullSpeech {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := publishAtomicOutput(transcriptPath, outputAbs); err != nil {
+			return err
+		}
 	}
 	return writeTranscribeFileResponse(out, transcribeFileResponse{
 		ContractVersion:   transcribeFileContractVersion,

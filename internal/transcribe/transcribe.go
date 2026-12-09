@@ -24,11 +24,16 @@ type Options struct {
 	WhisperSpeechGate         WhisperSpeechGateOptions
 	WhisperAdaptive           WhisperAdaptiveOptions
 	RequireFullSpeechCoverage bool
+	ReportFullSpeechCoverage  bool
 	Language                  string
 	Environment               map[string]string
 	FFmpegCommand             string
 	StageTiming               stages.Observer
 	productionProfile         bool
+}
+
+func (o Options) checksFullSpeechCoverage() bool {
+	return o.RequireFullSpeechCoverage || o.ReportFullSpeechCoverage
 }
 
 type ManagedRunner interface {
@@ -120,7 +125,7 @@ func convertToASRWAV(ctx context.Context, opts Options, inputPath string, output
 		"-loglevel", "error",
 		"-y",
 	}
-	if opts.RequireFullSpeechCoverage {
+	if opts.checksFullSpeechCoverage() {
 		args = append(args, "-xerror", "-err_detect", "explode")
 	}
 	args = append(args,
@@ -135,7 +140,7 @@ func convertToASRWAV(ctx context.Context, opts Options, inputPath string, output
 		cleanup()
 		return "", func() {}, fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(string(output)))
 	}
-	if opts.RequireFullSpeechCoverage && strings.TrimSpace(string(output)) != "" {
+	if opts.checksFullSpeechCoverage() && strings.TrimSpace(string(output)) != "" {
 		cleanup()
 		return "", func() {}, fmt.Errorf("ffmpeg reported an audio decode error: %s", trimDetail(string(output)))
 	}

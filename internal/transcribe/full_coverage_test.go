@@ -87,6 +87,33 @@ esac
 	}
 }
 
+func TestFullSpeechScanClampsOnlyLastSileroFrame(t *testing.T) {
+	dir := t.TempDir()
+	const duration = 6.4098
+	for _, row := range []struct {
+		name, output string
+		wantError    bool
+	}{
+		{"zero-padded final frame", "Detected 1 speech segments:\nSpeech segment 0: start = 0, end = 643", false},
+		{"overrun exceeds one frame", "Detected 1 speech segments:\nSpeech segment 0: start = 0, end = 648", true},
+		{"overrun is not final segment", "Detected 2 speech segments:\nSpeech segment 0: start = 0, end = 643\nSpeech segment 1: start = 600, end = 643", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			gate := filepath.Join(dir, "gate")
+			writeCoverageFixtureCommand(t, gate, fmt.Sprintf("printf '%%s\\n' '%s'\n", row.output))
+			opts := Options{WhisperSpeechGate: WhisperSpeechGateOptions{Command: gate}}
+			speech, err := scanAllSpeech(t.Context(), opts, "fixture.wav", dir, duration)
+			if row.wantError {
+				if err == nil || !strings.Contains(err.Error(), "invalid detected speech") {
+					t.Fatalf("out-of-range VAD = %+v, %v", speech, err)
+				}
+			} else if err != nil || !slices.Equal(speech, []vadSpeechSegment{{0, duration}}) {
+				t.Fatalf("padded VAD bounded to audio = %+v, %v", speech, err)
+			}
+		})
+	}
+}
+
 func TestFullSpeechRejectsMinuteSegmentSupportedByOneSecond(t *testing.T) {
 	const text = "Слова и неподтверждённое продолжение."
 	decoded := whisperResponse{Duration: 60, Segments: []whisperSegment{coverageFixtureSegment(1, 60, text)}}

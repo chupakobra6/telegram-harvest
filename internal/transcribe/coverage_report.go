@@ -1,0 +1,151 @@
+package transcribe
+
+import (
+	"cmp"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+)
+
+type coverageReportEvent struct {
+	span vadSpeechSegment
+	text string
+	note string
+}
+
+func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset, duration float64, settings WhisperAdaptiveDescriptor) (string, []string, error) {
+	remaining := strings.Join(strings.Fields(decoded.Text), " ")
+	var events []coverageReportEvent
+	var grounded []vadSpeechSegment
+	var groundedText []string
+	var removed []string
+	terminal := terminalBoilerplateStart(decoded.Segments)
+	firstSpeech := 0
+	for index, segment := range decoded.Segments {
+		line := strings.TrimSpace(segment.Text)
+		flat := strings.Join(strings.Fields(line), " ")
+		if flat == "" {
+			continue
+		}
+		rest, found := strings.CutPrefix(remaining, flat)
+		if !found || (rest != "" && rest[0] != ' ') || segment.Start == nil || segment.End == nil {
+			return "", nil, fmt.Errorf("unconfirmed transcript does not match timestamped segments")
+		}
+		remaining = strings.TrimPrefix(rest, " ")
+		end := math.Min(*segment.End, math.Min(decoded.Duration, duration))
+		span := vadSpeechSegment{start: offset + *segment.Start, end: offset + end}
+		for firstSpeech < len(sourceSpeech) && sourceSpeech[firstSpeech].end <= span.start {
+			firstSpeech++
+		}
+		supported, largestGap := speechOverlap(span, sourceSpeech[firstSpeech:])
+		normalized := normalizeWhisperHallucination(line)
+		if index >= terminal || wholeSubtitleCredits.MatchString(normalized) {
+			removed = append(removed, line)
+			if supported > 0 {
+				events = append(events, coverageReportEvent{span: span, note: "Вместо речи распознана шаблонная фраза; текст не подтверждён."})
+			}
+			continue
+		}
+		if !isMeaningfulTranscript(line, normalized) {
+			continue
+		}
+		var mixedTerminalBoilerplate bool
+		if index == terminal-1 {
+			_, boilerplate := stripWhisperTerminalHallucinations(line)
+			mixedTerminalBoilerplate = len(boilerplate) != 0
+		}
+		clean, repeated := collapseWhisperLongFormExactRepetitions(line, settings)
+		if analyzeWhisperRepetition(clean, settings).Extreme {
+			events = append(events, coverageReportEvent{span: span, note: "Распознавание зациклилось; текст не подтверждён."})
+			continue
+		}
+		event := coverageReportEvent{span: span, text: clean}
+		spanDuration := span.end - span.start
+		// Count only positively supported lexical text. Unsupported fragments
+		// can still help a reader if some other speech grounds the transcript.
+		if supported > 0 && supported >= math.Min(0.25, spanDuration/2) {
+			grounded = append(grounded, span)
+			groundedText = append(groundedText, clean)
+		} else {
+			event.note = "По этим меткам речь не подтверждена; слова могут быть лишними или ошибочными."
+		}
+		if event.note == "" && (hasUnsupportedTranscriptPause(spanDuration, supported, largestGap) ||
+			mixedTerminalBoilerplate || containsSubtitleCredit.MatchString(normalized) || len(repeated) > 0) {
+			event.note = "Текст или его границы не удалось подтвердить; возможны пропуски или ошибки."
+		}
+		events = append(events, event)
+	}
+	if remaining != "" {
+		return "", nil, fmt.Errorf("unconfirmed transcript does not match timestamped segments")
+	}
+	if len(grounded) == 0 || analyzeWhisperRepetition(strings.Join(groundedText, "\n"), settings).Extreme {
+		return "", nil, fmt.Errorf("speech coverage could not be reported: no usable text supported by detected speech")
+	}
+
+	for _, missing := range unconfirmedSpeechRanges(sourceSpeech, grounded) {
+		events = append(events, coverageReportEvent{span: missing, note: "Обнаружена речь, но для этого интервала нет подтверждённого текста."})
+	}
+	slices.SortStableFunc(events, func(a, b coverageReportEvent) int { return cmp.Compare(a.span.start, b.span.start) })
+	return formatCoverageReport(events), removed, nil
+}
+
+func unconfirmedSpeechRanges(sourceSpeech, timed []vadSpeechSegment) []vadSpeechSegment {
+	var missing []vadSpeechSegment
+	first := 0
+	for _, speech := range sourceSpeech {
+		for first < len(timed) && timed[first].end <= speech.start {
+			first++
+		}
+		covered, _ := speechOverlap(speech, timed[first:])
+		if detectedSpeechCoverageError(speech, covered) == nil {
+			continue
+		}
+		if previous := len(missing) - 1; previous >= 0 && speech.start-missing[previous].end <= maxTranscriptSilenceSeconds {
+			missing[previous].end = speech.end
+		} else {
+			missing = append(missing, speech)
+		}
+	}
+	return missing
+}
+
+func formatCoverageReport(events []coverageReportEvent) string {
+	var report strings.Builder
+	report.WriteString("Расшифровка: покрытие речи не подтверждено. Для непроверенных мест указаны время и причина.\n")
+	var paragraph []string
+	var start, end float64
+	flush := func() {
+		if len(paragraph) == 0 {
+			return
+		}
+		fmt.Fprintf(&report, "\n[%s] %s\n", coverageReportTime(start), strings.Join(paragraph, " "))
+		paragraph = paragraph[:0]
+	}
+	for _, event := range events {
+		if event.note != "" {
+			flush()
+			fmt.Fprintf(&report, "\n[%s–%s] %s\n", coverageReportTime(event.span.start), coverageReportTime(event.span.end), event.note)
+			if event.text != "" {
+				report.WriteString(event.text + "\n")
+			}
+			continue
+		}
+		if len(paragraph) >= 5 || event.span.start-end > 2 || event.span.end-start > 30 {
+			flush()
+		}
+		if len(paragraph) == 0 {
+			start = event.span.start
+		}
+		paragraph = append(paragraph, event.text)
+		end = event.span.end
+	}
+	flush()
+	return report.String()
+}
+
+func coverageReportTime(seconds float64) string {
+	ms := int64(math.Round(seconds * float64(time.Second/time.Millisecond)))
+	return fmt.Sprintf("%02d:%02d:%02d.%03d", ms/3600000, ms/60000%60, ms/1000%60, ms%1000)
+}

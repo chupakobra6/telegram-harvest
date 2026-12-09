@@ -24,6 +24,10 @@ const (
 	// FFmpeg range arguments are rounded to milliseconds; Silero prints
 	// centiseconds. This is separate from the speech coverage tolerance.
 	speechScanDurationToleranceSeconds = 0.02
+	// whisper.cpp v1.9.1 pads the final Silero frame (512 samples at 16 kHz),
+	// then rounds its end to centiseconds. Allow one frame, half a centisecond,
+	// and one millisecond of WAV range rounding, only on the last segment.
+	speechScanFinalFrameToleranceSeconds = 0.038
 )
 
 // Exact boilerplate observed from Whisper. The normalizer removes punctuation
@@ -54,8 +58,12 @@ func scanAllSpeech(ctx context.Context, opts Options, wavPath, tempDir string, d
 		if err != nil {
 			return nil, fmt.Errorf("scan speech at %.3f..%.3fs: %w", offset, offset+windowDuration, err)
 		}
-		for _, segment := range segments {
-			if segment.start >= windowDuration || segment.end <= segment.start || segment.end > windowDuration+speechScanDurationToleranceSeconds {
+		for i, segment := range segments {
+			limit := windowDuration
+			if i == len(segments)-1 {
+				limit += speechScanFinalFrameToleranceSeconds
+			}
+			if segment.start >= windowDuration || segment.end <= segment.start || segment.end > limit {
 				return nil, fmt.Errorf("invalid detected speech %.3f..%.3fs in %.3fs window at %.3fs", segment.start, segment.end, windowDuration, offset)
 			}
 			detected = append(detected, vadSpeechSegment{
@@ -94,16 +102,22 @@ func validateFullSpeechCoverage(sourceSpeech, timed []vadSpeechSegment) error {
 			first++
 		}
 		coveredDuration, _ := speechOverlap(speech, timed[first:])
-		if coveredDuration == 0 {
-			return fmt.Errorf("detected speech at %.3f..%.3fs has no corresponding transcript segment", speech.start, speech.end)
+		if err := detectedSpeechCoverageError(speech, coveredDuration); err != nil {
+			return err
 		}
-		uncoveredDuration := speech.end - speech.start - coveredDuration
-		if uncoveredDuration > fullSpeechCoverageToleranceSeconds {
-			return fmt.Errorf("detected speech at %.3f..%.3fs has %.3fs total uncovered (tolerance %.3fs)", speech.start, speech.end, uncoveredDuration, fullSpeechCoverageToleranceSeconds)
-		}
-		if coveredDuration < (speech.end-speech.start)*minDetectedSpeechCoveredFraction {
-			return fmt.Errorf("detected speech at %.3f..%.3fs has only %.3fs covered", speech.start, speech.end, coveredDuration)
-		}
+	}
+	return nil
+}
+
+func detectedSpeechCoverageError(speech vadSpeechSegment, coveredDuration float64) error {
+	if coveredDuration == 0 {
+		return fmt.Errorf("detected speech at %.3f..%.3fs has no corresponding transcript segment", speech.start, speech.end)
+	}
+	if uncovered := speech.end - speech.start - coveredDuration; uncovered > fullSpeechCoverageToleranceSeconds {
+		return fmt.Errorf("detected speech at %.3f..%.3fs has %.3fs total uncovered (tolerance %.3fs)", speech.start, speech.end, uncovered, fullSpeechCoverageToleranceSeconds)
+	}
+	if coveredDuration < (speech.end-speech.start)*minDetectedSpeechCoveredFraction {
+		return fmt.Errorf("detected speech at %.3f..%.3fs has only %.3fs covered", speech.start, speech.end, coveredDuration)
 	}
 	return nil
 }
@@ -138,14 +152,7 @@ func verifyTimedTranscriptWithLocalization(decoded whisperResponse, text string,
 	timed := make([]vadSpeechSegment, 0, len(decoded.Segments))
 	kept := make([]string, 0, len(decoded.Segments))
 	var removed []string
-	terminal := len(decoded.Segments)
-	for terminal > 0 {
-		line := strings.TrimSpace(decoded.Segments[terminal-1].Text)
-		if _, known := whisperTerminalHallucinations[normalizeWhisperHallucination(line)]; line != "" && !known {
-			break
-		}
-		terminal--
-	}
+	terminal := terminalBoilerplateStart(decoded.Segments)
 	firstSpeech := 0
 	for index, segment := range decoded.Segments {
 		line := strings.TrimSpace(segment.Text)
@@ -185,15 +192,14 @@ func verifyTimedTranscriptWithLocalization(decoded whisperResponse, text string,
 		kept = append(kept, line)
 		// Only punctuation and recognized sound annotations are non-text.
 		// Ordinary words still need evidence even when put in brackets.
-		if strings.IndexFunc(line, unicode.IsLetter) < 0 && strings.IndexFunc(line, unicode.IsNumber) < 0 || isSoundAnnotation(line, normalized) {
+		if !isMeaningfulTranscript(line, normalized) {
 			continue
 		}
 		if supported == 0 {
 			return "", nil, nil, fmt.Errorf("timestamped transcript segment at %.3f..%.3fs has no corresponding detected speech", span.start, span.end)
 		}
 		unsupported := span.end - span.start - supported
-		if largestGap > maxTranscriptSilenceSeconds ||
-			(unsupported > maxTranscriptSilenceSeconds && supported < (span.end-span.start)*minTranscriptSpeechSupportedFraction) {
+		if hasUnsupportedTranscriptPause(span.end-span.start, supported, largestGap) {
 			if localize != nil {
 				available := localCoverageBounds(decoded.Segments, index, span, offset, math.Min(decoded.Duration, duration))
 				if localized := localize(span, available, line); len(localized) > 0 {
@@ -214,6 +220,23 @@ func verifyTimedTranscriptWithLocalization(decoded whisperResponse, text string,
 	return text, timed, removed, nil
 }
 
+func terminalBoilerplateStart(segments []whisperSegment) int {
+	terminal := len(segments)
+	for terminal > 0 {
+		line := strings.TrimSpace(segments[terminal-1].Text)
+		if _, known := whisperTerminalHallucinations[normalizeWhisperHallucination(line)]; line != "" && !known {
+			break
+		}
+		terminal--
+	}
+	return terminal
+}
+
+func hasUnsupportedTranscriptPause(duration, supported, largestGap float64) bool {
+	return largestGap > maxTranscriptSilenceSeconds ||
+		(duration-supported > maxTranscriptSilenceSeconds && supported < duration*minTranscriptSpeechSupportedFraction)
+}
+
 func isSoundAnnotation(line, normalized string) bool {
 	if !(strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") ||
 		strings.HasPrefix(line, "(") && strings.HasSuffix(line, ")")) {
@@ -226,4 +249,9 @@ func isSoundAnnotation(line, normalized string) bool {
 	default:
 		return false
 	}
+}
+
+func isMeaningfulTranscript(line, normalized string) bool {
+	return strings.IndexFunc(line, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) >= 0 &&
+		!isSoundAnnotation(line, normalized)
 }

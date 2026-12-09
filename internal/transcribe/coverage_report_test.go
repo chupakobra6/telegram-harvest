@@ -1,0 +1,161 @@
+package transcribe
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestReportFullSpeechCoverageFromSingleNativeDecode(t *testing.T) {
+	first := coverageFixtureSegment(0.2, 1, "Начало разговора.")
+	middle := coverageFixtureSegment(2, 15, "Первая фраза. Могли быть ошибки. Вторая фраза.")
+	tail := coverageFixtureSegment(16, 17, "Договорились.")
+	left := coverageFixtureSegment(3, 5.25, "Первая фраза.")
+	right := coverageFixtureSegment(9.64, 14, "Вторая фраза.")
+	for _, row := range []struct {
+		name        string
+		segments    []whisperSegment
+		wantNote    string
+		wantError   string
+		wantCovered bool
+	}{
+		{name: "verified receipt is unchanged", segments: []whisperSegment{first, left, right, tail}, wantCovered: true},
+		{name: "failed tail recovery keeps native draft", segments: []whisperSegment{first}, wantNote: "[00:00:16.000–00:00:17.000] Обнаружена речь"},
+		{name: "long native pause with inconsistent replay", segments: []whisperSegment{first, middle, tail}, wantNote: "[00:00:02.000–00:00:15.000] Текст или его границы не удалось подтвердить"},
+		{name: "unsupported ordinary text stays visible", segments: []whisperSegment{first, coverageFixtureSegment(6, 8, "Сомнительная фраза."), tail}, wantNote: "[00:00:06.000–00:00:08.000] По этим меткам речь не подтверждена"},
+		{name: "mixed terminal boilerplate stays visibly uncertain", segments: []whisperSegment{first, left, right, coverageFixtureSegment(16, 17, "Договорились.\nСпасибо за просмотр.")}, wantNote: "[00:00:16.000–00:00:17.000] Текст или его границы не удалось подтвердить"},
+		{name: "corrupt audio never publishes", wantError: "File ended prematurely"},
+		{name: "silence never publishes", wantError: "no speech detected"},
+		{name: "empty ASR never publishes", wantError: "no timestamped speech"},
+		{name: "malformed timing never publishes", segments: []whisperSegment{coverageFixtureSegment(-1, 17, "Ошибочная метка.")}, wantError: "invalid timestamps"},
+		{name: "malformed text mapping never publishes", segments: []whisperSegment{first, tail}, wantError: "does not match timestamped segments"},
+		{name: "unfounded text never publishes", segments: []whisperSegment{coverageFixtureSegment(18, 19, "Этих слов могло не быть.")}, wantError: "no usable text supported"},
+		{name: "only known boilerplate never publishes", segments: []whisperSegment{coverageFixtureSegment(16, 17, "Корректор А.Кулакова")}, wantError: "no usable text supported"},
+		{name: "cancellation never publishes", segments: []whisperSegment{first, tail}, wantError: "context canceled"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ffmpeg := filepath.Join(dir, "ffmpeg")
+			script := `
+duration=20
+while [ "$#" -gt 1 ]; do
+	if [ "$1" = -t ]; then
+		shift
+		duration="$1"
+	fi
+	shift
+done
+head -c "$(awk -v d="$duration" 'BEGIN { printf "%d", int(d*32000+0.5)+44 }')" /dev/zero > "$1"
+`
+			if row.name == "corrupt audio never publishes" {
+				script += "printf 'File ended prematurely\\n' >&2\n"
+			}
+			writeCoverageFixtureCommand(t, ffmpeg, script)
+			gate := filepath.Join(dir, "whisper-vad-speech-segments")
+			vad := "Detected 4 speech segments:\nSpeech segment 0: start = 20, end = 100\nSpeech segment 1: start = 300, end = 525\nSpeech segment 2: start = 964, end = 1400\nSpeech segment 3: start = 1600, end = 1700"
+			if row.name == "silence never publishes" {
+				vad = "Detected 0 speech segments:"
+			}
+			writeCoverageFixtureCommand(t, gate, fmt.Sprintf(`
+for arg do last="$arg"; done
+case "$last" in
+	*.asr-tail-recovery-*) printf 'Detected 1 speech segments:\nSpeech segment 0: start = 10, end = 800\n' ;;
+	*) printf '%%s\n' '%s' ;;
+esac
+`, vad))
+			lines := make([]string, 0, len(row.segments))
+			for _, segment := range row.segments {
+				lines = append(lines, segment.Text)
+			}
+			original := strings.Join(lines, "\n")
+			originalResponse := original
+			if row.name == "malformed text mapping never publishes" {
+				originalResponse += " Добавление без метки."
+			}
+			var fullDecodes, replays atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if err := req.ParseMultipartForm(1 << 20); err != nil {
+					t.Errorf("parse ASR request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer req.MultipartForm.RemoveAll()
+				if req.FormValue("detect_language") == "true" {
+					_ = json.NewEncoder(w).Encode(whisperResponse{Language: "ru"})
+					return
+				}
+				header := req.MultipartForm.File["file"][0]
+				duration := wavPCM16MonoDuration(header.Size)
+				if duration == 20 {
+					fullDecodes.Add(1)
+					if row.name == "cancellation never publishes" {
+						cancel()
+						return
+					}
+					_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Text: originalResponse, Segments: row.segments})
+					return
+				}
+				replays.Add(1)
+				retry := coverageFixtureSegment(0.25, duration-0.25, "Не совпадающий текст.")
+				if strings.HasPrefix(header.Filename, ".asr-tail-recovery-") {
+					retry = coverageFixtureSegment(0.1, 0.8, "Только начало.")
+				}
+				_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Text: retry.Text, Segments: []whisperSegment{retry}})
+			}))
+			defer server.Close()
+			opts := ProductionOptions(filepath.Join(dir, "whisper-server"), ProductionModelFile, ProductionSpeechGateFile, ffmpeg, nil)
+			opts.ReportFullSpeechCoverage = true
+			runner := &WhisperServerRunner{opts: opts, cmd: &exec.Cmd{}, baseURL: server.URL, client: server.Client()}
+			output := filepath.Join(dir, "output.txt")
+			result, err := runner.RunDetailed(ctx, filepath.Join(dir, "input.mp4"), output)
+			if fullDecodes.Load() > 1 {
+				t.Fatalf("report reran full decode %d times", fullDecodes.Load())
+			}
+			if row.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), row.wantError) {
+					t.Fatalf("failure = %v, want %q", err, row.wantError)
+				}
+				if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("invalid result was published: %v", err)
+				}
+				return
+			}
+			if err != nil || !result.SpeechDetected || result.Diagnostics == nil ||
+				result.Diagnostics.FullSpeechCoverageValidated != row.wantCovered ||
+				result.Diagnostics.SpeechCoverageUnconfirmed == row.wantCovered ||
+				result.Diagnostics.SourceAudioDurationSeconds != 20 {
+				t.Fatalf("report = %+v, %v", result, err)
+			}
+			if row.wantCovered && result.Text != original {
+				t.Fatalf("verified transcript changed: %q", result.Text)
+			}
+			if !row.wantCovered {
+				if !strings.HasPrefix(result.Text, "Расшифровка: покрытие речи не подтверждено.") || !strings.Contains(result.Text, row.wantNote) {
+					t.Fatalf("report is missing uncertainty note %q:\n%s", row.wantNote, result.Text)
+				}
+				for _, line := range lines {
+					if !strings.Contains(result.Text, line) {
+						t.Fatalf("report dropped original line %q", line)
+					}
+				}
+			}
+			if row.name == "failed tail recovery keeps native draft" && (replays.Load() != 1 || result.Diagnostics.CoverageValidated) {
+				t.Fatalf("failed tail retry incorrectly marked validated: replays=%d diagnostics=%+v", replays.Load(), result.Diagnostics)
+			}
+			if written, err := os.ReadFile(output); err != nil || string(written) != result.Text {
+				t.Fatalf("published report differs from response: %q, %v", written, err)
+			}
+		})
+	}
+}

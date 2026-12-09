@@ -230,6 +230,24 @@ func TestRunTranscribeFileCheckUsesProductionRuntime(t *testing.T) {
 	if response.ValidationStatus != transcribeValidationRuntimeReady || response.Backend.FullSpeechCoveragePolicy == "" {
 		t.Fatalf("unexpected strict check response: %+v", response)
 	}
+
+	code, stdout, stderr = runCommand(t, []string{"--profile", "main", "transcribe-file", "--check", "--report-full-speech-coverage"}, env)
+	if code != 0 {
+		t.Fatalf("report check code=%d stderr=%s", code, stderr)
+	}
+	if err := json.Unmarshal([]byte(stdout), &response); err != nil {
+		t.Fatalf("decode report response: %v\n%s", err, stdout)
+	}
+	if response.ValidationStatus != transcribeValidationRuntimeReady || !strings.Contains(response.Backend.FullSpeechCoveragePolicy, "annotated-draft") {
+		t.Fatalf("unexpected report check response: %+v", response)
+	}
+}
+
+func TestRunTranscribeFileCoverageModesAreExclusive(t *testing.T) {
+	code, _, stderr := runCommand(t, []string{"--profile", "main", "transcribe-file", "--check", "--report-full-speech-coverage", "--require-full-speech-coverage"}, nil)
+	if code != 1 || !strings.Contains(stderr, "mutually exclusive") {
+		t.Fatalf("code=%d stderr=%s", code, stderr)
+	}
 }
 
 func TestRunTranscribeFileRejectsRemovedTrustedLongFormMode(t *testing.T) {
