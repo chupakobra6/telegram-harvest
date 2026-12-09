@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	fullSpeechCoveragePolicy = "bidirectional-silero-final-segments-v2"
+	fullSpeechCoveragePolicy = "bidirectional-silero-local-redecode-v3"
 	// Allow imperfect alignment of model timestamps, not missing utterances.
 	// All gaps in a detected speech interval share this single budget.
 	fullSpeechCoverageToleranceSeconds = 0.75
@@ -83,6 +83,11 @@ func validateFullSpeechCoverage(sourceSpeech, timed []vadSpeechSegment) error {
 	if len(sourceSpeech) == 0 {
 		return fmt.Errorf("no speech detected")
 	}
+	for i := 1; i < len(timed); i++ {
+		if timed[i].start < timed[i-1].start || timed[i].end < timed[i-1].end {
+			return fmt.Errorf("verified transcript timestamps are not in source order")
+		}
+	}
 	first := 0
 	for _, speech := range sourceSpeech {
 		for first < len(timed) && timed[first].end <= speech.start {
@@ -125,6 +130,10 @@ func speechOverlap(span vadSpeechSegment, evidence []vadSpeechSegment) (coveredD
 // boilerplate wholly outside detected speech can be removed. Unclear timing
 // or mixed content must leave the original available, not drop spoken words.
 func verifyTimedTranscript(decoded whisperResponse, text string, sourceSpeech []vadSpeechSegment, offset, duration float64) (string, []vadSpeechSegment, []string, error) {
+	return verifyTimedTranscriptWithLocalization(decoded, text, sourceSpeech, offset, duration, nil)
+}
+
+func verifyTimedTranscriptWithLocalization(decoded whisperResponse, text string, sourceSpeech []vadSpeechSegment, offset, duration float64, localize func(span, available vadSpeechSegment, text string) []vadSpeechSegment) (string, []vadSpeechSegment, []string, error) {
 	remaining := strings.Join(strings.Fields(text), " ")
 	timed := make([]vadSpeechSegment, 0, len(decoded.Segments))
 	kept := make([]string, 0, len(decoded.Segments))
@@ -185,6 +194,13 @@ func verifyTimedTranscript(decoded whisperResponse, text string, sourceSpeech []
 		unsupported := span.end - span.start - supported
 		if largestGap > maxTranscriptSilenceSeconds ||
 			(unsupported > maxTranscriptSilenceSeconds && supported < (span.end-span.start)*minTranscriptSpeechSupportedFraction) {
+			if localize != nil {
+				available := localCoverageBounds(decoded.Segments, index, span, offset, math.Min(decoded.Duration, duration))
+				if localized := localize(span, available, line); len(localized) > 0 {
+					timed = append(timed, localized...)
+					continue
+				}
+			}
 			return "", nil, nil, fmt.Errorf("timestamped transcript segment at %.3f..%.3fs has %.3fs without detected speech (longest pause %.3fs)", span.start, span.end, unsupported, largestGap)
 		}
 		timed = append(timed, span)

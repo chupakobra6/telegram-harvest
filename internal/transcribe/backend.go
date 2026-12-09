@@ -186,6 +186,7 @@ type Diagnostics struct {
 	MaximumRepeatedTokenSpan          int      `json:"maximum_repeated_token_span,omitempty"`
 	RemovedTerminalHallucinations     []string `json:"removed_terminal_hallucinations,omitempty"`
 	RemovedUnsupportedHallucinations  []string `json:"removed_unsupported_hallucinations,omitempty"`
+	LocalizedSpeechVerificationClips  int      `json:"localized_speech_verification_clips,omitempty"`
 }
 
 // ProductionOptions is the only ASR profile used by product commands. Paths

@@ -397,7 +397,14 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 		return "", nil, fmt.Errorf("whisper.cpp long-form returned an extreme repetition loop: block=%d tokens repetitions=%d span=%d tokens", repetition.BlockTokens, repetition.Repetitions, repetition.SpanTokens)
 	}
 	if r.opts.RequireFullSpeechCoverage {
-		filtered, timed, removed, err := verifyTimedTranscript(decoded, text, sourceSpeech, leadingOffset, duration)
+		var budget localCoverageBudget
+		localize := func(span, available vadSpeechSegment, line string) []vadSpeechSegment {
+			return r.localizeSpeechLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, span, available, line, &budget)
+		}
+		filtered, timed, removed, err := verifyTimedTranscriptWithLocalization(decoded, text, sourceSpeech, leadingOffset, duration, localize)
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
 		if err == nil {
 			err = validateFullSpeechCoverage(sourceSpeech, timed)
 		}
@@ -409,6 +416,7 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 		diagnostics.LastSegmentEndSeconds = timed[len(timed)-1].end - leadingOffset
 		diagnostics.TrailingSpeechCoverageGapSeconds = math.Max(0, lastDetectedSpeechEnd-diagnostics.LastSegmentEndSeconds)
 		diagnostics.RemovedUnsupportedHallucinations = removed
+		diagnostics.LocalizedSpeechVerificationClips = budget.clips
 		diagnostics.FullSpeechCoverageValidated = true
 	}
 	return text, diagnostics, nil
