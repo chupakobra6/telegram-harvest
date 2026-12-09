@@ -188,6 +188,7 @@ type Diagnostics struct {
 	RemovedTerminalHallucinations     []string `json:"removed_terminal_hallucinations,omitempty"`
 	RemovedUnsupportedHallucinations  []string `json:"removed_unsupported_hallucinations,omitempty"`
 	LocalizedSpeechVerificationClips  int      `json:"localized_speech_verification_clips,omitempty"`
+	SpeechWindowRecoveryClips         int      `json:"speech_window_recovery_clips,omitempty"`
 }
 
 // ProductionOptions is the only ASR profile used by product commands. Paths
@@ -250,7 +251,7 @@ func (o Options) Descriptor() Descriptor {
 		descriptor.FullSpeechCoveragePolicy = fullSpeechCoveragePolicy
 	}
 	if o.ReportFullSpeechCoverage {
-		descriptor.FullSpeechCoveragePolicy += "+annotated-draft-v1"
+		descriptor.FullSpeechCoveragePolicy += "+annotated-draft-window-recovery-v2"
 	}
 	return descriptor
 }

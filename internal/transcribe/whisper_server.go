@@ -327,7 +327,26 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	var recoveryOffset float64
 	recovered := false
 	tailUnconfirmed := false
-	if err != nil && coverageGap > settings.TrailingCoverageToleranceSeconds {
+	var reportLoop *vadSpeechSegment
+	windowClips := 0
+	if r.opts.ReportFullSpeechCoverage && (err == nil || coverageGap > settings.TrailingCoverageToleranceSeconds) {
+		loop, found, loopErr := reportNativeLoopSpan(decoded, leadingOffset, duration, settings)
+		if loopErr != nil {
+			return "", nil, loopErr
+		}
+		if found {
+			reportLoop = &loop
+			decoded, windowClips, err = r.retryReportSpeechWindowsLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, duration, settings)
+			if err != nil {
+				return "", nil, err
+			}
+			coverageGap, err = validateTimestampedLongFormResponse(decoded, duration, lastDetectedSpeechEnd, settings.TrailingCoverageToleranceSeconds)
+			if err != nil && coverageGap > settings.TrailingCoverageToleranceSeconds {
+				tailUnconfirmed, err = true, nil
+			}
+		}
+	}
+	if reportLoop == nil && err != nil && coverageGap > settings.TrailingCoverageToleranceSeconds {
 		original := decoded
 		decoded, recoveryOffset, err = r.recoverLongFormTailLocked(ctx, wavPath, decoded, lastDetectedSpeechEnd, decodeRequest, settings)
 		if err == nil {
@@ -365,6 +384,7 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	diagnostics.DetectedLanguage = strings.ToLower(strings.TrimSpace(detected.Language))
 	diagnostics.LanguageDetectionSeconds = languageDetectionDuration.Seconds()
 	diagnostics.InitialPromptApplied = decodeRequest.InitialPrompt != ""
+	diagnostics.SpeechWindowRecoveryClips = windowClips
 	terminal := strings.TrimSpace(decoded.Segments[len(decoded.Segments)-1].Text)
 	if strictRecovery {
 		raw := strings.TrimSpace(decoded.Text)
@@ -376,7 +396,11 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 			return "", nil, fmt.Errorf("whisper.cpp short-form recovery loop reaches the terminal segment")
 		}
 	}
-	text, repeated := collapseWhisperLongFormExactRepetitions(decoded.Text, settings)
+	text := decoded.Text
+	var repeated []string
+	if reportLoop == nil {
+		text, repeated = collapseWhisperLongFormExactRepetitions(text, settings)
+	}
 	if strictRecovery {
 		first := strings.TrimSpace(decoded.Segments[0].Text)
 		filtered, stripped := stripWhisperTerminalHallucinations(text)
@@ -403,7 +427,10 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 		}
 	}
 	diagnostics.RemovedTerminalHallucinations = append(diagnostics.RemovedTerminalHallucinations, repeated...)
-	repetition := analyzeWhisperRepetition(text, settings)
+	var repetition whisperRepetitionAnalysis
+	if reportLoop == nil {
+		repetition = analyzeWhisperRepetition(text, settings)
+	}
 	diagnostics.ExtremeRepetitionDetected = repetition.Extreme
 	diagnostics.MaximumRepeatedTokenBlock = repetition.BlockTokens
 	diagnostics.MaximumTokenBlockRepetitions = repetition.Repetitions
@@ -420,7 +447,7 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 		var filtered string
 		var timed []vadSpeechSegment
 		var removed []string
-		if !tailUnconfirmed && !repetition.Extreme {
+		if reportLoop == nil && !tailUnconfirmed && !repetition.Extreme {
 			filtered, timed, removed, err = verifyTimedTranscriptWithLocalization(decoded, text, sourceSpeech, leadingOffset, duration, localize)
 			if err == nil {
 				err = validateFullSpeechCoverage(sourceSpeech, timed)
@@ -432,8 +459,8 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 		if err != nil && !r.opts.ReportFullSpeechCoverage {
 			return "", nil, fmt.Errorf("full speech coverage could not be verified: %w", err)
 		}
-		if err != nil || tailUnconfirmed || repetition.Extreme {
-			text, removed, err = annotateUnconfirmedSpeech(decoded, sourceSpeech, leadingOffset, duration, settings)
+		if reportLoop != nil || err != nil || tailUnconfirmed || repetition.Extreme {
+			text, removed, err = annotateUnconfirmedSpeech(decoded, sourceSpeech, leadingOffset, duration, settings, reportLoop)
 			if err != nil {
 				return "", nil, err
 			}

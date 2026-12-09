@@ -1,0 +1,200 @@
+package transcribe
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestReportFullSpeechCoverageRecoversAPathologicalNativeLoop(t *testing.T) {
+	first := coverageFixtureSegment(1, 3, "Начало полноценного разговора.")
+	const loop = "Неверная машинная фраза повторяется."
+	const good = "Подтверждаю текущий пункт повестки."
+	segments := []whisperSegment{first}
+	for start := 11.0; start <= 51; start += 10 {
+		segments = append(segments, coverageFixtureSegment(start, start+2, loop))
+	}
+	native := first.Text + strings.Repeat("\n"+loop, 5)
+	for _, row := range []struct {
+		name        string
+		wantError   string
+		wantMissing bool
+	}{
+		{name: "independent equal phrases are not one loop"},
+		{name: "one unrecovered window is annotated", wantMissing: true},
+		{name: "only early useful text", wantError: "did not ground enough detected speech"},
+		{name: "replay has no detected speech support", wantError: "no usable text supported"},
+		{name: "replay is another loop", wantError: "speech window returned an extreme repetition loop"},
+		{name: "replay has malformed mapping", wantError: "speech window text does not match"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ffmpeg := filepath.Join(dir, "ffmpeg")
+			writeCoverageFixtureCommand(t, ffmpeg, `
+duration=60
+while [ "$#" -gt 1 ]; do
+	if [ "$1" = -t ]; then
+		shift
+		duration="$1"
+	fi
+	shift
+done
+head -c "$(awk -v d="$duration" 'BEGIN { printf "%d", int(d*32000+0.5)+44 }')" /dev/zero > "$1"
+`)
+			gate := filepath.Join(dir, "whisper-vad-speech-segments")
+			writeCoverageFixtureCommand(t, gate, `
+printf '%s\n' 'Detected 6 speech segments:' \
+	'Speech segment 0: start = 100, end = 300' \
+	'Speech segment 1: start = 1100, end = 1300' \
+	'Speech segment 2: start = 2100, end = 2300' \
+	'Speech segment 3: start = 3100, end = 3300' \
+	'Speech segment 4: start = 4100, end = 4300' \
+	'Speech segment 5: start = 5100, end = 5300'
+`)
+			var fullDecodes, replays atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if err := req.ParseMultipartForm(1 << 20); err != nil {
+					t.Errorf("parse ASR request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer req.MultipartForm.RemoveAll()
+				if req.FormValue("detect_language") == "true" {
+					_ = json.NewEncoder(w).Encode(whisperResponse{Language: "ru"})
+					return
+				}
+				file := req.MultipartForm.File["file"][0]
+				duration := wavPCM16MonoDuration(file.Size)
+				if !strings.HasPrefix(file.Filename, ".asr-report-window-") {
+					fullDecodes.Add(1)
+					_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Text: native, Segments: segments})
+					return
+				}
+				index := replays.Add(1)
+				if duration != 2.5 || req.FormValue("language") != "ru" || req.FormValue("no_timestamps") != "false" || req.FormValue("prompt") != "" {
+					t.Errorf("invalid independent window: duration=%.3f, settings=%v", duration, req.MultipartForm.Value)
+				}
+				reply := whisperResponse{Duration: duration}
+				switch {
+				case row.name == "only early useful text" && index > 1, row.wantMissing && index == 3:
+					// A structurally valid but empty recognition remains a gap.
+				case row.name == "replay has no detected speech support":
+					reply.Text = good
+					reply.Segments = []whisperSegment{coverageFixtureSegment(0, 0.1, good)}
+				case row.name == "replay is another loop":
+					reply.Text = strings.TrimSpace(strings.Repeat(loop+" ", 5))
+					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, 2.25, reply.Text)}
+				case row.name == "replay has malformed mapping":
+					reply.Text = good + " Нет метки."
+					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, 2.25, good)}
+				default:
+					reply.Text = good
+					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, 2.25, good)}
+				}
+				_ = json.NewEncoder(w).Encode(reply)
+			}))
+			defer server.Close()
+			opts := ProductionOptions(filepath.Join(dir, "whisper-server"), ProductionModelFile, ProductionSpeechGateFile, ffmpeg, nil)
+			opts.ReportFullSpeechCoverage = true
+			runner := &WhisperServerRunner{opts: opts, cmd: &exec.Cmd{}, baseURL: server.URL, client: server.Client()}
+			output := filepath.Join(dir, "output.txt")
+			result, err := runner.RunDetailed(t.Context(), filepath.Join(dir, "input.mp4"), output)
+			if fullDecodes.Load() != 1 {
+				t.Fatalf("full decodes = %d, want one", fullDecodes.Load())
+			}
+			if row.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), row.wantError) {
+					t.Fatalf("failed recovery = %v, want %q", err, row.wantError)
+				}
+				if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failed recovery published output: %v", err)
+				}
+				return
+			}
+			if err != nil || result.Diagnostics == nil || !result.Diagnostics.SpeechCoverageUnconfirmed ||
+				result.Diagnostics.FullSpeechCoverageValidated || result.Diagnostics.SpeechWindowRecoveryClips != 6 || replays.Load() != 6 {
+				t.Fatalf("window recovery = %+v, %v", result, err)
+			}
+			wantLines := 6
+			if row.wantMissing {
+				wantLines = 5
+			}
+			if strings.Contains(result.Text, loop) || strings.Count(result.Text, good) != wantLines ||
+				!strings.Contains(result.Text, "[00:00:11.000–00:00:53.000] Первичное распознавание зациклилось") ||
+				(strings.Contains(result.Text, "[00:00:21.000–00:00:23.000] Обнаружена речь") != row.wantMissing) {
+				t.Fatalf("unexpected recovered text:\n%s", result.Text)
+			}
+		})
+	}
+}
+
+func TestReportSpeechWindowsAreShortDisjointAndRetainDetectedSpeech(t *testing.T) {
+	speech := []vadSpeechSegment{{1, 2}, {4, 6}, {9.25, 70}, {82, 83}}
+	windows := planReportSpeechWindows(speech, 0, 85)
+	if len(windows) != 5 || windows[0] != (vadSpeechSegment{.75, 6.25}) {
+		t.Fatalf("unexpected grouped windows: %+v", windows)
+	}
+	for i, window := range windows {
+		if window.end-window.start > reportSpeechWindowSeconds || (i > 0 && window.start < windows[i-1].end) {
+			t.Fatalf("window is too long or overlaps its predecessor: %+v", windows)
+		}
+	}
+	for _, interval := range speech {
+		covered, _ := speechOverlap(interval, windows)
+		if covered != interval.end-interval.start {
+			t.Fatalf("window plan lost detected speech: %+v with %.3fs covered", interval, covered)
+		}
+	}
+}
+
+func TestReportSpeechWindowRecoveryDoesNotCountOneWordOverLongSpeech(t *testing.T) {
+	const oneWord = "Согласен."
+	const good = "Подробная расшифровка предложения сообщает достаточно слов и подтверждает всю реплику."
+	first := vadSpeechSegment{1, 29}
+	second := vadSpeechSegment{40, 50}
+	speech := []vadSpeechSegment{first, second}
+	settings := ProductionWhisperAdaptive().normalized()
+	for _, row := range []struct {
+		name       string
+		text       string
+		wantErr    string
+		wantSparse bool
+	}{
+		{"two sparse windows fail", oneWord, "no usable text supported", false},
+		{"normal short window doesn't rescue sparse loop", good, "did not ground enough detected speech", false},
+		{"sparse text may be marked with sufficient other support", good, "", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			intervals := speech
+			end := 60.0
+			if row.wantSparse {
+				intervals = append(append([]vadSpeechSegment(nil), speech...), vadSpeechSegment{60, 80})
+				end = 85
+			}
+			decoded := whisperResponse{Duration: end, Text: oneWord + "\n" + row.text, Segments: []whisperSegment{
+				coverageFixtureSegment(first.start, first.end, oneWord),
+				coverageFixtureSegment(second.start, second.end, row.text),
+			}}
+			if row.wantSparse {
+				decoded.Text += "\n" + good
+				decoded.Segments = append(decoded.Segments, coverageFixtureSegment(60, 80, good))
+			}
+			loop := vadSpeechSegment{first.start, end}
+			report, _, err := annotateUnconfirmedSpeech(decoded, intervals, 0, end, settings, &loop)
+			if row.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), row.wantErr) || report != "" {
+					t.Fatalf("sparse recovery error = %v, want %q; report = %q", err, row.wantErr, report)
+				}
+			} else if err != nil || !strings.Contains(report, "распознано слишком мало слов") || !strings.Contains(report, oneWord) {
+				t.Fatalf("report must mark the sparse region while preserving text: %v\n%s", err, report)
+			}
+		})
+	}
+}

@@ -7,7 +7,13 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
+
+// Replay timestamps alone can overstate recovery: e.g. a one-word segment
+// returned for a full speech window. Two supported seconds per lexical unit
+// is already generous; sparser segments do not count towards recovered time.
+const reportWindowMaxSecondsPerLexicalUnit = 2.0
 
 type coverageReportEvent struct {
 	span vadSpeechSegment
@@ -15,7 +21,7 @@ type coverageReportEvent struct {
 	note string
 }
 
-func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset, duration float64, settings WhisperAdaptiveDescriptor) (string, []string, error) {
+func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset, duration float64, settings WhisperAdaptiveDescriptor, replayedLoop *vadSpeechSegment) (string, []string, error) {
 	remaining := strings.Join(strings.Fields(decoded.Text), " ")
 	var events []coverageReportEvent
 	var grounded []vadSpeechSegment
@@ -56,6 +62,7 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 			_, boilerplate := stripWhisperTerminalHallucinations(line)
 			mixedTerminalBoilerplate = len(boilerplate) != 0
 		}
+		originalLoop := analyzeWhisperRepetition(line, settings).Extreme
 		clean, repeated := collapseWhisperLongFormExactRepetitions(line, settings)
 		if analyzeWhisperRepetition(clean, settings).Extreme {
 			events = append(events, coverageReportEvent{span: span, note: "Распознавание зациклилось; текст не подтверждён."})
@@ -65,7 +72,9 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 		spanDuration := span.end - span.start
 		// Count only positively supported lexical text. Unsupported fragments
 		// can still help a reader if some other speech grounds the transcript.
-		if supported > 0 && supported >= math.Min(0.25, spanDuration/2) {
+		if replayedLoop != nil && supported > reportWindowMaxSecondsPerLexicalUnit*float64(countReportLexicalUnits(clean)) {
+			event.note = "Обнаружена продолжительная речь, но распознано слишком мало слов для этого интервала."
+		} else if !originalLoop && supported > 0 && supported >= math.Min(0.25, spanDuration/2) {
 			grounded = append(grounded, span)
 			groundedText = append(groundedText, clean)
 		} else {
@@ -80,8 +89,22 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 	if remaining != "" {
 		return "", nil, fmt.Errorf("unconfirmed transcript does not match timestamped segments")
 	}
-	if len(grounded) == 0 || analyzeWhisperRepetition(strings.Join(groundedText, "\n"), settings).Extreme {
+	if len(grounded) == 0 {
 		return "", nil, fmt.Errorf("speech coverage could not be reported: no usable text supported by detected speech")
+	}
+	if replayedLoop == nil {
+		if analyzeWhisperRepetition(strings.Join(groundedText, "\n"), settings).Extreme {
+			return "", nil, fmt.Errorf("speech coverage could not be reported: detected speech is represented by a repetition loop")
+		}
+	} else {
+		// Independently validated windows are not one contiguous decode: don't
+		// fabricate a repetition by concatenating short phrases from separate clips.
+		whole := vadSpeechSegment{offset, offset + duration}
+		if !recoveredSpeechFractionSufficient(sourceSpeech, grounded, whole) ||
+			!recoveredSpeechFractionSufficient(sourceSpeech, grounded, *replayedLoop) {
+			return "", nil, fmt.Errorf("speech window retry did not ground enough detected speech overall and in the original loop")
+		}
+		events = append(events, coverageReportEvent{span: *replayedLoop, note: "Первичное распознавание зациклилось. Текст восстановлен независимыми фрагментами; оставшиеся пропуски отмечены отдельно."})
 	}
 
 	for _, missing := range unconfirmedSpeechRanges(sourceSpeech, grounded) {
@@ -89,6 +112,46 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 	}
 	slices.SortStableFunc(events, func(a, b coverageReportEvent) int { return cmp.Compare(a.span.start, b.span.start) })
 	return formatCoverageReport(events), removed, nil
+}
+
+func countReportLexicalUnits(text string) int {
+	count := 0
+	inWord := false
+	for _, current := range text {
+		switch {
+		case unicode.In(current, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul):
+			// These scripts often encode a phrase without spaces.
+			count++
+			inWord = false
+		case unicode.IsLetter(current) || unicode.IsNumber(current):
+			if !inWord {
+				count++
+				inWord = true
+			}
+		case !unicode.IsMark(current):
+			inWord = false
+		}
+	}
+	return count
+}
+
+func recoveredSpeechFractionSufficient(sourceSpeech, timed []vadSpeechSegment, region vadSpeechSegment) bool {
+	first := 0
+	var total, covered float64
+	for _, speech := range sourceSpeech {
+		speech.start = math.Max(speech.start, region.start)
+		speech.end = math.Min(speech.end, region.end)
+		if speech.start >= speech.end {
+			continue
+		}
+		for first < len(timed) && timed[first].end <= speech.start {
+			first++
+		}
+		duration, _ := speechOverlap(speech, timed[first:])
+		covered += duration
+		total += speech.end - speech.start
+	}
+	return total > 0 && covered >= total*minDetectedSpeechCoveredFraction
 }
 
 func unconfirmedSpeechRanges(sourceSpeech, timed []vadSpeechSegment) []vadSpeechSegment {
