@@ -1,26 +1,34 @@
 package mtproto
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/chupakobra6/telegram-harvest/internal/harvest"
+	"github.com/chupakobra6/telegram-harvest/internal/runlock"
 )
 
 const (
-	mediaCacheVersion    = 1
-	mediaCacheRetention  = 30 * 24 * time.Hour
-	mediaCacheTempMaxAge = 24 * time.Hour
+	mediaCacheVersion            = 1
+	mediaCacheRetention          = 30 * 24 * time.Hour
+	mediaCacheTempMaxAge         = 24 * time.Hour
+	mediaCacheLockWait           = time.Second
+	transcriptionMediaTempPrefix = "telegram-media-"
+	cacheDownloadTempPrefix      = "download-"
+	cacheMetadataTempPrefix      = ".metadata-"
+	mediaPublicationTempPrefix   = ".media-"
 )
 
 type persistentMediaCache struct {
@@ -73,6 +81,85 @@ func mediaCacheRoot(mediaDir string) string {
 	return filepath.Join(filepath.Dir(clean), ".media-cache")
 }
 
+func (s *Session) maintainMediaStorage(mediaDir string) {
+	if strings.TrimSpace(mediaDir) == "" {
+		return
+	}
+	cache := s.persistentMediaCache(mediaDir)
+	cache.pruneOnce()
+	pruneStaleMediaTemps(filepath.Join(mediaDir, ".tmp"), transcriptionMediaTempPrefix, cache.now())
+}
+
+func pruneStaleMediaTemps(dir, prefix string, now time.Time) {
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if mediaTempName(entry.Name(), prefix) {
+			removeOldMediaFile(dir, entry, now, mediaCacheTempMaxAge)
+		}
+	}
+}
+
+func mediaTempName(name, prefix string) bool {
+	suffix, ok := strings.CutPrefix(name, prefix)
+	if !ok {
+		return false
+	}
+	random, extension, _ := strings.Cut(suffix, ".")
+	value, err := strconv.ParseUint(random, 10, 32)
+	return err == nil && strconv.FormatUint(value, 10) == random && !strings.Contains(extension, ".")
+}
+
+func removeOldMediaFile(dir string, entry os.DirEntry, now time.Time, maxAge time.Duration) {
+	info, err := entry.Info()
+	if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= maxAge {
+		return
+	}
+	path := filepath.Join(dir, entry.Name())
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return
+	}
+	opened, statErr := file.Stat()
+	current, pathErr := os.Lstat(path)
+	if statErr == nil && pathErr == nil && os.SameFile(info, opened) && os.SameFile(opened, current) &&
+		now.Sub(opened.ModTime()) > maxAge && now.Sub(current.ModTime()) > maxAge {
+		_ = os.Remove(path)
+	}
+}
+
+// Keep the inode locked until the last consumer (the downloader or ASR worker)
+// has removed it. A later run can recover scratch left by a dead process.
+func createLeasedMediaTemp(dir, pattern string) (*os.File, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	file, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		removeLeasedMediaTemp(file)
+		return nil, err
+	}
+	return file, nil
+}
+
+func removeLeasedMediaTemp(file *os.File) {
+	_ = os.Remove(file.Name())
+	_ = file.Close()
+}
+
 func mediaCacheIdentity(attachment harvest.Attachment) (string, bool) {
 	mediaID := strings.TrimSpace(attachment.MediaID)
 	if mediaID == "" {
@@ -86,33 +173,38 @@ func mediaCacheIdentity(attachment harvest.Attachment) (string, bool) {
 	}
 }
 
-func (c *persistentMediaCache) NewDownloadPath(fileName string) (string, error) {
-	if c == nil {
-		return "", errors.New("media cache is nil")
-	}
+func (c *persistentMediaCache) newDownloadTemp(fileName string) (*os.File, error) {
 	tempDir := filepath.Join(c.root, ".tmp")
-	if err := os.MkdirAll(tempDir, 0o700); err != nil {
-		return "", fmt.Errorf("prepare media cache temp dir: %w", err)
-	}
 	extension := filepath.Ext(safeFileName(fileName))
-	file, err := os.CreateTemp(tempDir, "download-*"+extension)
-	if err != nil {
-		return "", fmt.Errorf("create media cache temp file: %w", err)
-	}
-	path := file.Name()
-	if err := file.Close(); err != nil {
-		_ = os.Remove(path)
-		return "", fmt.Errorf("close media cache temp file: %w", err)
-	}
-	return path, nil
+	return createLeasedMediaTemp(tempDir, cacheDownloadTempPrefix+"*"+extension)
 }
 
-func (c *persistentMediaCache) Restore(identity, target string, expectedSize int64) (bool, error) {
+func (c *persistentMediaCache) lock(ctx context.Context) (*runlock.Handle, error) {
+	root, err := runlock.CanonicalPath(c.root)
+	if err != nil {
+		return nil, err
+	}
+	// The cache is optional: don't stall collection if another owner stops
+	// making progress. Callers still download or publish without the cache.
+	wait, cancel := context.WithTimeout(ctx, mediaCacheLockWait)
+	defer cancel()
+	return runlock.AcquireContext(wait, root+".harvest.lock")
+}
+
+func (c *persistentMediaCache) Restore(ctx context.Context, identity, target string, expectedSize int64) (bool, error) {
 	if c == nil || strings.TrimSpace(identity) == "" {
 		return false, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, err := os.Stat(c.root); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	lock, err := c.lock(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer lock.Release()
 	c.ensurePrunedLocked()
 
 	identityHash := mediaCacheIdentityHash(identity)
@@ -129,7 +221,7 @@ func (c *persistentMediaCache) Restore(identity, target string, expectedSize int
 	return true, nil
 }
 
-func (c *persistentMediaCache) Store(identity, source, target string, expectedSize int64) error {
+func (c *persistentMediaCache) Store(ctx context.Context, identity, source, target string, expectedSize int64) error {
 	if c == nil || strings.TrimSpace(identity) == "" {
 		return errors.New("media cache identity is empty")
 	}
@@ -143,6 +235,11 @@ func (c *persistentMediaCache) Store(identity, source, target string, expectedSi
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	lock, err := c.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
 	c.ensurePrunedLocked()
 	identityHash := mediaCacheIdentityHash(identity)
 	paths := c.entryPaths(identityHash)
@@ -175,8 +272,30 @@ func (c *persistentMediaCache) Prune() error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	lock, err := runlock.AcquireResources(c.root)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
 	c.pruned = true
 	return c.pruneLocked()
+}
+
+func (c *persistentMediaCache) pruneOnce() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pruned {
+		return
+	}
+	if _, err := os.Stat(c.root); err != nil {
+		return
+	}
+	lock, err := runlock.AcquireResources(c.root)
+	if err != nil {
+		return
+	}
+	defer lock.Release()
+	c.ensurePrunedLocked()
 }
 
 func (c *persistentMediaCache) ensurePrunedLocked() {
@@ -188,58 +307,72 @@ func (c *persistentMediaCache) ensurePrunedLocked() {
 }
 
 func (c *persistentMediaCache) pruneLocked() error {
-	if strings.TrimSpace(c.root) == "" {
-		return nil
-	}
-	now := c.now()
-	err := filepath.WalkDir(c.root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if errors.Is(walkErr, os.ErrNotExist) {
-				return nil
-			}
-			return walkErr
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		if filepath.Base(filepath.Dir(path)) == ".tmp" {
-			info, err := entry.Info()
-			if err == nil && now.Sub(info.ModTime()) > mediaCacheTempMaxAge {
-				_ = os.Remove(path)
-			}
-			return nil
-		}
-		extension := filepath.Ext(path)
-		switch extension {
-		case ".json":
-			metadata, err := readMediaCacheMetadata(path)
-			paths := mediaCacheEntryPaths{
-				data:     strings.TrimSuffix(path, extension) + ".data",
-				metadata: path,
-			}
-			if err != nil || metadata.Version != mediaCacheVersion || metadata.LastUsedAt.IsZero() {
-				c.removeEntry(paths)
-				return nil
-			}
-			if now.Sub(metadata.LastUsedAt) > c.retention {
-				c.removeEntry(paths)
-			}
-		case ".data":
-			metadataPath := strings.TrimSuffix(path, extension) + ".json"
-			if _, err := os.Stat(metadataPath); !errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			info, err := entry.Info()
-			if err == nil && now.Sub(info.ModTime()) > c.retention {
-				_ = os.Remove(path)
-			}
-		}
-		return nil
-	})
+	info, err := os.Lstat(c.root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	return err
+	if err != nil || !info.IsDir() {
+		return err
+	}
+	now := c.now()
+	pruneStaleMediaTemps(filepath.Join(c.root, ".tmp"), cacheDownloadTempPrefix, now)
+	shards, err := os.ReadDir(c.root)
+	if err != nil {
+		return err
+	}
+	for _, shard := range shards {
+		if !shard.IsDir() || !mediaCacheHashPart(shard.Name(), 2) {
+			continue
+		}
+		if err := c.pruneShard(shard.Name(), now); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func mediaCacheHashPart(name string, length int) bool {
+	if len(name) != length || strings.ToLower(name) != name {
+		return false
+	}
+	_, err := hex.DecodeString(name)
+	return err == nil
+}
+
+func (c *persistentMediaCache) pruneShard(shard string, now time.Time) error {
+	dir := filepath.Join(c.root, shard)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		extension := filepath.Ext(name)
+		if extension == ".tmp" && (mediaTempName(name, cacheMetadataTempPrefix) || mediaTempName(name, mediaPublicationTempPrefix)) {
+			removeOldMediaFile(dir, entry, now, mediaCacheTempMaxAge)
+			continue
+		}
+		hash := strings.TrimSuffix(name, extension)
+		if !strings.HasPrefix(hash, shard) || !mediaCacheHashPart(hash, sha256.Size*2) {
+			continue
+		}
+		paths := c.entryPaths(hash)
+		switch extension {
+		case ".json":
+			metadata, err := readMediaCacheMetadata(paths.metadata)
+			if err != nil || metadata.Version != mediaCacheVersion || metadata.LastUsedAt.IsZero() || now.Sub(metadata.LastUsedAt) > c.retention {
+				c.removeEntry(paths)
+			}
+		case ".data":
+			if _, err := os.Lstat(paths.metadata); errors.Is(err, os.ErrNotExist) {
+				removeOldMediaFile(dir, entry, now, c.retention)
+			}
+		}
+	}
+	return nil
 }
 
 func (c *persistentMediaCache) loadValidEntryLocked(
@@ -329,7 +462,7 @@ func writeMediaCacheMetadataAtomic(path string, metadata mediaCacheMetadata) err
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".metadata-*.tmp")
+	file, err := os.CreateTemp(filepath.Dir(path), cacheMetadataTempPrefix+"*.tmp")
 	if err != nil {
 		return err
 	}
@@ -365,7 +498,7 @@ func publishMediaFileAtomic(source, target string) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return err
 	}
-	tempFile, err := os.CreateTemp(filepath.Dir(target), ".media-*.tmp")
+	tempFile, err := os.CreateTemp(filepath.Dir(target), mediaPublicationTempPrefix+"*.tmp")
 	if err != nil {
 		return err
 	}

@@ -140,7 +140,7 @@ func TestArchiveVoiceUsesOneTelegramTransferAndKeepsItsOriginal(t *testing.T) {
 			if keep {
 				records = append(records, newRecord(3, 10), newRecord(4, 20))
 			}
-			plan := newMediaDownloadPlan()
+			plan := newMediaDownloadPlan(t.Context())
 			session.planAttachmentTranscription(&records[0], 0, location, "voice.oga", opts, pipeline, plan)
 			if keep {
 				session.planAttachmentTranscription(&records[1], 0, location, "voice.oga", opts, pipeline, plan)
@@ -182,7 +182,7 @@ func TestArchiveVoiceUsesOneTelegramTransferAndKeepsItsOriginal(t *testing.T) {
 					t.Fatalf("duplicate or sender scope lost: duplicate=%+v other=%+v", duplicate, other)
 				}
 				retry := newRecord(2, 10)
-				plan := newMediaDownloadPlan()
+				plan := newMediaDownloadPlan(t.Context())
 				session.planAttachmentTranscription(&retry, 0, location, "voice.oga", opts, pipeline, plan)
 				if len(plan.tasks) != 0 || retry.Attachments[0].LocalPath != first.LocalPath || !retry.Attachments[0].TranscriptCached {
 					t.Fatalf("cached transcript and original should be reused: %+v", retry.Attachments[0])
@@ -190,7 +190,7 @@ func TestArchiveVoiceUsesOneTelegramTransferAndKeepsItsOriginal(t *testing.T) {
 				silent := newRecord(5, 10)
 				silent.Attachments[0].Kind = "video"
 				silent.Attachments[0].NoAudio = true
-				plan = newMediaDownloadPlan()
+				plan = newMediaDownloadPlan(t.Context())
 				session.planAttachmentTranscription(&silent, 0, location, "silent.mp4", opts, pipeline, plan)
 				if err := coordinator.runBatch(t.Context(), plan.tasks, nil); err != nil {
 					t.Fatal(err)
@@ -267,7 +267,7 @@ func TestRetainedOriginalRetriesFailedTransferWithoutPublishingPartialFile(t *te
 			defer coordinator.finish()
 			fetch := func() harvest.Attachment {
 				record := newRecord()
-				plan := newMediaDownloadPlan()
+				plan := newMediaDownloadPlan(t.Context())
 				session.planAttachmentTranscription(&record, 0, &tg.InputDocumentFileLocation{ID: 3}, "original.bin", opts, nil, plan)
 				if err := coordinator.runBatch(t.Context(), plan.tasks, nil); err != nil {
 					t.Fatal(err)
@@ -304,11 +304,11 @@ func TestMediaDownloadPlanRestoresCacheBeforeScheduling(t *testing.T) {
 	if err := os.WriteFile(source, []byte("content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := session.persistentMediaCache(mediaDir).Store(identity, source, filepath.Join(t.TempDir(), "seed.jpg"), attachment.Size); err != nil {
+	if err := session.persistentMediaCache(mediaDir).Store(t.Context(), identity, source, filepath.Join(t.TempDir(), "seed.jpg"), attachment.Size); err != nil {
 		t.Fatal(err)
 	}
 	record := harvest.MessageRecord{Chat: harvest.Chat{ID: 1}, MessageID: 2, Attachments: []harvest.Attachment{attachment}}
-	plan := newMediaDownloadPlan()
+	plan := newMediaDownloadPlan(t.Context())
 	session.planSavedAttachment(&record, 0, &tg.InputPhotoFileLocation{}, attachment.FileName, mediaDir, false, nil, plan)
 
 	if len(plan.tasks) != 0 {
@@ -326,7 +326,7 @@ func TestMediaDownloadPlanRestoresCacheBeforeScheduling(t *testing.T) {
 func TestMediaDownloadPlanDeduplicatesColdCacheAndCleansCancellation(t *testing.T) {
 	mediaDir := filepath.Join(t.TempDir(), "media")
 	session := &Session{client: &telegram.Client{}}
-	plan := newMediaDownloadPlan()
+	plan := newMediaDownloadPlan(t.Context())
 	records := []harvest.MessageRecord{
 		{Chat: harvest.Chat{ID: 1}, MessageID: 10, Attachments: []harvest.Attachment{{Kind: "photo", MediaID: "photo:1:y", FileName: "a.jpg", Size: 7}}},
 		{Chat: harvest.Chat{ID: 2}, MessageID: 20, Attachments: []harvest.Attachment{{Kind: "photo", MediaID: "photo:1:y", FileName: "b.jpg", Size: 7}}},
@@ -337,21 +337,15 @@ func TestMediaDownloadPlanDeduplicatesColdCacheAndCleansCancellation(t *testing.
 	if len(plan.tasks) != 1 || len(plan.savedByKey) != 1 {
 		t.Fatalf("tasks=%d groups=%d, want one cold-cache transfer", len(plan.tasks), len(plan.savedByKey))
 	}
-	var sourcePath string
-	for _, group := range plan.savedByKey {
-		sourcePath = group.sourcePath
-	}
-	if _, err := os.Stat(sourcePath); err != nil {
-		t.Fatalf("prepared source missing: %v", err)
-	}
+	tempDir := filepath.Join(mediaCacheRoot(mediaDir), ".tmp")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	coordinator := newDownloadCoordinator(nil, nil)
 	if err := coordinator.runBatch(ctx, plan.tasks, nil); err == nil {
 		t.Fatal("expected cancellation")
 	}
-	if _, err := os.Stat(sourcePath); !os.IsNotExist(err) {
-		t.Fatalf("temporary source survived cancellation: %v", err)
+	if _, err := os.Stat(tempDir); !os.IsNotExist(err) {
+		t.Fatalf("canceled transfer created a temporary download directory: %v", err)
 	}
 	for _, record := range records {
 		if !strings.Contains(record.Attachments[0].DownloadError, context.Canceled.Error()) {
@@ -379,7 +373,7 @@ func TestMediaDownloadPlanCancellationReleasesTranscriptClaim(t *testing.T) {
 			Kind: "voice", MediaID: "document:3", FileName: "voice.oga", Size: 512,
 		}},
 	}
-	plan := newMediaDownloadPlan()
+	plan := newMediaDownloadPlan(t.Context())
 	(&Session{client: &telegram.Client{}}).planAttachmentTranscription(
 		&record,
 		0,

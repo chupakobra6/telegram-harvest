@@ -77,7 +77,7 @@ func TestRichMessageMediaPreservesCaptionsMetadataAndDownloadIndexes(t *testing.
 		t.Fatalf("rich metadata lost: %+v", record.Attachments)
 	}
 	session := &Session{client: &telegram.Client{}}
-	plan := newMediaDownloadPlan()
+	plan := newMediaDownloadPlan(t.Context())
 	session.planRecordMediaDownloads(msg, &record, harvest.HistoryOptions{DownloadMedia: true, MediaDir: t.TempDir()}, nil, plan)
 	if len(plan.tasks) != 3 {
 		t.Fatalf("download plan has %d tasks, want 3", len(plan.tasks))

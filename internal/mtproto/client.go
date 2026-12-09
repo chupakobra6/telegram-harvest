@@ -508,6 +508,9 @@ func (s *Session) DumpHistory(ctx context.Context, chat string, opts harvest.His
 		return harvest.Chat{}, harvest.HistoryStats{}, err
 	}
 	opts = normalizeHistoryOptions(opts)
+	if opts.DownloadMedia {
+		s.maintainMediaStorage(opts.MediaDir)
+	}
 	topicByID := map[int]harvest.Topic{}
 	if opts.TopicID > 0 {
 		topicByID[opts.TopicID] = harvest.Topic{ID: opts.TopicID, Title: opts.TopicTitle, TopMessageID: opts.TopicID}
@@ -620,6 +623,7 @@ func (s *Session) DownloadMessageMedia(ctx context.Context, chat string, message
 	if strings.TrimSpace(mediaDir) == "" {
 		mediaDir = "media-manual"
 	}
+	s.maintainMediaStorage(mediaDir)
 	s.saveAttachmentFile(
 		ctx,
 		&record,
@@ -719,6 +723,9 @@ func (s *Session) DumpOutgoingRange(ctx context.Context, opts harvest.OutgoingRa
 	}
 	if opts.End.IsZero() || !opts.End.After(opts.Start) {
 		return harvest.OutgoingStats{}, fmt.Errorf("end time must be after start time")
+	}
+	if opts.History.DownloadMedia {
+		s.maintainMediaStorage(opts.History.MediaDir)
 	}
 	pipeline, err := newMediaPipeline(ctx, opts.History)
 	if err != nil {
@@ -1090,7 +1097,7 @@ func (s *Session) dumpHistoryStreaming(
 			batchRecords = append(batchRecords, record)
 			batchMessages = append(batchMessages, msgClass)
 		}
-		plan := newMediaDownloadPlan()
+		plan := newMediaDownloadPlan(ctx)
 		for index := range batchRecords {
 			s.planRecordMediaDownloads(batchMessages[index], &batchRecords[index], opts, pipeline, plan)
 		}
@@ -1321,7 +1328,7 @@ func (s *Session) collectDailyHistory(
 			pageRecords = append(pageRecords, record)
 			pageMessages = append(pageMessages, msgClass)
 		}
-		plan := newMediaDownloadPlan()
+		plan := newMediaDownloadPlan(ctx)
 		for index := range pageRecords {
 			s.planRecordMediaDownloads(pageMessages[index], &pageRecords[index], opts.History, pipeline, plan)
 		}
@@ -2775,28 +2782,16 @@ func transcriptCacheKey(record harvest.MessageRecord, index int, attachment harv
 	)
 }
 
-func createTemporaryMediaPath(mediaDir string, fileName string) (string, error) {
+func createTemporaryMedia(mediaDir string, fileName string) (*os.File, error) {
 	if strings.TrimSpace(mediaDir) == "" {
 		mediaDir = os.TempDir()
 	}
 	tempDir := filepath.Join(mediaDir, ".tmp")
-	if err := os.MkdirAll(tempDir, 0o700); err != nil {
-		return "", err
-	}
 	extension := filepath.Ext(safeFileName(fileName))
 	if extension == "" {
 		extension = ".bin"
 	}
-	file, err := os.CreateTemp(tempDir, "telegram-media-*"+extension)
-	if err != nil {
-		return "", err
-	}
-	path := file.Name()
-	if err := file.Close(); err != nil {
-		_ = os.Remove(path)
-		return "", err
-	}
-	return path, nil
+	return createLeasedMediaTemp(tempDir, transcriptionMediaTempPrefix+"*"+extension)
 }
 
 func transcribeOptions(opts harvest.HistoryOptions) transcribe.Options {

@@ -1259,7 +1259,7 @@ func TestTranscribeAttachmentMediaSkipsTelegramNoAudioBeforeDownload(t *testing.
 		}},
 	}
 	var events []harvest.ASRLogEvent
-	plan := newMediaDownloadPlan()
+	plan := newMediaDownloadPlan(t.Context())
 	(&Session{}).planAttachmentTranscription(&record, 0, nil, "silent.mp4", harvest.HistoryOptions{
 		TranscribeMedia:     true,
 		VideoTranscribeMode: harvest.VideoTranscribeAll,
@@ -1452,7 +1452,7 @@ func TestDownloadRecordMediaEnsuresTranscriptAttachmentMetadata(t *testing.T) {
 	record := harvest.MessageRecord{MessageID: 55, Kind: "voice"}
 
 	session := &Session{}
-	session.planRecordMediaDownloads(&tg.Message{ID: 55, Media: media}, &record, harvest.HistoryOptions{DownloadMedia: true}, nil, newMediaDownloadPlan())
+	session.planRecordMediaDownloads(&tg.Message{ID: 55, Media: media}, &record, harvest.HistoryOptions{DownloadMedia: true}, nil, newMediaDownloadPlan(t.Context()))
 
 	if len(record.Attachments) != 1 {
 		t.Fatalf("attachments len = %d, want 1", len(record.Attachments))

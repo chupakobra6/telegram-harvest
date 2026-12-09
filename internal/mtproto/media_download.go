@@ -16,6 +16,7 @@ import (
 )
 
 type mediaDownloadPlan struct {
+	ctx        context.Context
 	tasks      []*mediaDownloadTask
 	savedByKey map[string]*savedMediaDownload
 }
@@ -26,20 +27,22 @@ type savedMediaTarget struct {
 }
 
 type savedMediaDownload struct {
-	session        *Session
-	location       tg.InputFileLocationClass
-	expectedBytes  int64
-	sourcePath     string
-	removeSource   bool
-	cache          *persistentMediaCache
-	cacheIdentity  string
-	targets        []savedMediaTarget
-	downloadTiming stages.DownloadTransferObserver
-	transferErr    error
+	ctx             context.Context
+	session         *Session
+	location        tg.InputFileLocationClass
+	expectedBytes   int64
+	sourcePath      string
+	prepareSource   func() (*os.File, error)
+	temporarySource *os.File
+	cache           *persistentMediaCache
+	cacheIdentity   string
+	targets         []savedMediaTarget
+	downloadTiming  stages.DownloadTransferObserver
+	transferErr     error
 }
 
-func newMediaDownloadPlan() *mediaDownloadPlan {
-	return &mediaDownloadPlan{savedByKey: make(map[string]*savedMediaDownload)}
+func newMediaDownloadPlan(ctx context.Context) *mediaDownloadPlan {
+	return &mediaDownloadPlan{ctx: ctx, savedByKey: make(map[string]*savedMediaDownload)}
 }
 
 func (p *mediaDownloadPlan) add(task *mediaDownloadTask) {
@@ -190,7 +193,7 @@ func (s *Session) planSavedAttachment(
 	var cache *persistentMediaCache
 	if cacheable && !overwrite {
 		cache = s.persistentMediaCache(mediaDir)
-		if hit, err := cache.Restore(cacheIdentity, target, attachment.Size); err == nil && hit {
+		if hit, err := cache.Restore(plan.ctx, cacheIdentity, target, attachment.Size); err == nil && hit {
 			attachment.MediaCached = true
 			return
 		}
@@ -205,22 +208,11 @@ func (s *Session) planSavedAttachment(
 		}
 	}
 
-	sourcePath := target
-	removeSource := false
-	if cache != nil {
-		if tempPath, err := cache.NewDownloadPath(fileName); err == nil {
-			sourcePath = tempPath
-			removeSource = true
-		} else {
-			cache = nil
-		}
-	}
 	group := &savedMediaDownload{
+		ctx:            plan.ctx,
 		session:        s,
 		location:       location,
 		expectedBytes:  attachment.Size,
-		sourcePath:     sourcePath,
-		removeSource:   removeSource,
 		cache:          cache,
 		cacheIdentity:  cacheIdentity,
 		targets:        []savedMediaTarget{targetInfo},
@@ -236,6 +228,10 @@ func (d *savedMediaDownload) task() *mediaDownloadTask {
 	return &mediaDownloadTask{
 		Slots: adaptiveDownloadThreads(d.expectedBytes),
 		Transfer: func(ctx context.Context) {
+			if err := d.prepareDownloadSource(); err != nil {
+				d.transferErr = err
+				return
+			}
 			downloadCtx, cancel := context.WithTimeout(ctx, defaultDownloadTimeout)
 			defer cancel()
 			d.transferErr = d.session.downloadFile(downloadCtx, d.location, d.sourcePath, d.expectedBytes, d.downloadTiming)
@@ -249,15 +245,40 @@ func (d *savedMediaDownload) task() *mediaDownloadTask {
 	}
 }
 
+func (d *savedMediaDownload) prepareDownloadSource() error {
+	if d.prepareSource != nil {
+		file, err := d.prepareSource()
+		if err != nil {
+			return fmt.Errorf("prepare temporary media: %w", err)
+		}
+		d.temporarySource = file
+		d.sourcePath = file.Name()
+		return nil
+	}
+	target := d.targets[0].path
+	if d.cache != nil {
+		if file, err := d.cache.newDownloadTemp(filepath.Base(target)); err == nil {
+			d.temporarySource = file
+			d.sourcePath = file.Name()
+			return nil
+		}
+		d.cache = nil
+	}
+	d.sourcePath = target
+	return nil
+}
+
 func (d *savedMediaDownload) publish() {
 	if d == nil {
 		return
 	}
-	if d.removeSource {
-		defer os.Remove(d.sourcePath)
+	if d.temporarySource != nil {
+		defer removeLeasedMediaTemp(d.temporarySource)
 	}
 	if d.transferErr != nil {
-		_ = os.Remove(d.sourcePath)
+		if d.sourcePath != "" && d.temporarySource == nil {
+			_ = os.Remove(d.sourcePath)
+		}
 		for _, target := range d.targets {
 			target.attachment.DownloadError = d.transferErr.Error()
 		}
@@ -266,10 +287,10 @@ func (d *savedMediaDownload) publish() {
 	for index, target := range d.targets {
 		if d.cache != nil {
 			if index == 0 {
-				if err := d.cache.Store(d.cacheIdentity, d.sourcePath, target.path, d.expectedBytes); err == nil {
+				if err := d.cache.Store(d.ctx, d.cacheIdentity, d.sourcePath, target.path, d.expectedBytes); err == nil {
 					continue
 				}
-			} else if hit, err := d.cache.Restore(d.cacheIdentity, target.path, d.expectedBytes); err == nil && hit {
+			} else if hit, err := d.cache.Restore(d.ctx, d.cacheIdentity, target.path, d.expectedBytes); err == nil && hit {
 				target.attachment.MediaCached = true
 				continue
 			}
@@ -324,15 +345,10 @@ func (s *Session) planAttachmentTranscription(
 			attachment.DownloadError = fmt.Sprintf("inspect retained transcription media: %v", err)
 			return
 		}
-		tempPath, err := createTemporaryMediaPath(opts.MediaDir, fileName)
-		if err != nil {
-			attachment.DownloadError = fmt.Sprintf("prepare temporary media: %v", err)
-			return
-		}
 		download := savedMediaDownload{
 			session: s, location: location, expectedBytes: attachment.Size,
-			sourcePath: tempPath, removeSource: true,
-			targets: []savedMediaTarget{{attachment: attachment, path: target}}, downloadTiming: opts.DownloadTiming,
+			prepareSource: func() (*os.File, error) { return createTemporaryMedia(opts.MediaDir, fileName) },
+			targets:       []savedMediaTarget{{attachment: attachment, path: target}}, downloadTiming: opts.DownloadTiming,
 		}
 		plan.add(download.task())
 	}
@@ -378,7 +394,7 @@ func (s *Session) planAttachmentTranscription(
 		return
 	}
 
-	var tempPath string
+	var temporaryInput *os.File
 	var transferErr error
 	var downloadSeconds float64
 	var startEvent *harvest.ASRLogEvent
@@ -386,7 +402,7 @@ func (s *Session) planAttachmentTranscription(
 		Slots: adaptiveDownloadThreads(attachment.Size),
 		Transfer: func(ctx context.Context) {
 			var err error
-			tempPath, err = createTemporaryMediaPath(opts.MediaDir, fileName)
+			temporaryInput, err = createTemporaryMedia(opts.MediaDir, fileName)
 			if err != nil {
 				transferErr = fmt.Errorf("prepare temporary media: %w", err)
 				return
@@ -396,20 +412,20 @@ func (s *Session) planAttachmentTranscription(
 			downloadCtx, cancel := context.WithTimeout(ctx, defaultDownloadTimeout)
 			defer cancel()
 			downloadStarted := time.Now()
-			transferErr = s.downloadFile(downloadCtx, location, tempPath, attachment.Size, opts.DownloadTiming)
+			transferErr = s.downloadFile(downloadCtx, location, temporaryInput.Name(), attachment.Size, opts.DownloadTiming)
 			downloadSeconds = secondsSince(downloadStarted)
 		},
 		Fail: func(err error) { transferErr = err },
 		After: func() {
 			if transferErr == nil && retainedName != "" {
 				target := mediaTargetPath(opts.MediaDir, *record, index, retainedName)
-				if err := publishMediaFileAtomic(tempPath, target); err != nil {
+				if err := publishMediaFileAtomic(temporaryInput.Name(), target); err != nil {
 					transferErr = fmt.Errorf("retain transcription media: %w", err)
 				} else {
 					attachment.LocalPath = target
 				}
 			}
-			finishTranscriptionDownload(record, index, attachment, pipeline, opts, transcribeOpts, transcriptPath, tempPath, downloadSeconds, startEvent, transferErr)
+			finishTranscriptionDownload(record, index, attachment, pipeline, opts, transcribeOpts, transcriptPath, temporaryInput, downloadSeconds, startEvent, transferErr)
 		},
 		Cancel: func(err error) {
 			pipeline.releaseClaim(transcriptPath)
@@ -433,7 +449,7 @@ func finishTranscriptionDownload(
 	opts harvest.HistoryOptions,
 	transcribeOpts transcribe.Options,
 	transcriptPath string,
-	tempPath string,
+	temporaryInput *os.File,
 	downloadSeconds float64,
 	startEvent *harvest.ASRLogEvent,
 	transferErr error,
@@ -442,8 +458,8 @@ func finishTranscriptionDownload(
 		emitASRLog(opts, *startEvent)
 	}
 	if transferErr != nil {
-		if tempPath != "" {
-			_ = os.Remove(tempPath)
+		if temporaryInput != nil {
+			removeLeasedMediaTemp(temporaryInput)
 		}
 		pipeline.releaseClaim(transcriptPath)
 		attachment.DownloadError = transferErr.Error()
@@ -454,7 +470,8 @@ func finishTranscriptionDownload(
 	}
 	job := mediaPipelineJob{
 		Key:              transcriptPath,
-		InputPath:        tempPath,
+		InputPath:        temporaryInput.Name(),
+		temporaryInput:   temporaryInput,
 		TranscriptPath:   transcriptPath,
 		Record:           *record,
 		Attachment:       *attachment,
@@ -463,7 +480,6 @@ func finishTranscriptionDownload(
 		TranscribeOption: transcribeOpts,
 	}
 	if err := pipeline.enqueue(job); err != nil {
-		_ = os.Remove(tempPath)
 		pipeline.releaseClaim(transcriptPath)
 		attachment.TranscriptError = transcriptErrorMessage(err)
 		emitASRLog(opts, asrLogEvent("error", "transcribe", attachment.TranscriptError, *record, index, *attachment))
@@ -482,7 +498,7 @@ func (s *Session) saveAttachmentFile(
 	downloadTiming stages.DownloadTransferObserver,
 	downloadQueueTiming stages.DownloadQueueWaitObserver,
 ) {
-	plan := newMediaDownloadPlan()
+	plan := newMediaDownloadPlan(ctx)
 	s.planSavedAttachment(record, index, location, fileName, mediaDir, overwrite, downloadTiming, plan)
 	coordinator := newDownloadCoordinator(nil, func(ctx context.Context) error {
 		return s.reserveDownloadWave(ctx, downloadQueueTiming)

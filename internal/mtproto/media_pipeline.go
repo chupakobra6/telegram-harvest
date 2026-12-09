@@ -27,12 +27,21 @@ const (
 type mediaPipelineJob struct {
 	Key              string
 	InputPath        string
+	temporaryInput   *os.File
 	TranscriptPath   string
 	Record           harvest.MessageRecord
 	Attachment       harvest.Attachment
 	AttachmentIndex  int
 	DownloadSeconds  float64
 	TranscribeOption transcribe.Options
+}
+
+func (job mediaPipelineJob) removeInput() {
+	if job.temporaryInput != nil {
+		removeLeasedMediaTemp(job.temporaryInput)
+	} else {
+		_ = os.Remove(job.InputPath)
+	}
 }
 
 type mediaPipelineResult struct {
@@ -197,7 +206,7 @@ func (p *mediaPipeline) enqueue(job mediaPipelineJob) error {
 	p.mu.Lock()
 	if p.closing {
 		p.mu.Unlock()
-		_ = os.Remove(job.InputPath)
+		job.removeInput()
 		return fmt.Errorf("media pipeline is closed")
 	}
 	p.jobsSubmitted++
@@ -218,7 +227,7 @@ func (p *mediaPipeline) enqueue(job mediaPipelineJob) error {
 		p.jobsSubmitted--
 		delete(p.claimed, job.Key)
 		p.mu.Unlock()
-		_ = os.Remove(job.InputPath)
+		job.removeInput()
 		return p.ctx.Err()
 	}
 }
@@ -238,7 +247,7 @@ func (p *mediaPipeline) runWorker(worker *mediaPipelineWorker) {
 		p.markJobStarted(job)
 		select {
 		case <-p.ctx.Done():
-			_ = os.Remove(job.InputPath)
+			job.removeInput()
 			p.storeResult(worker, mediaPipelineResult{Job: job, Err: p.ctx.Err()})
 			continue
 		default:
@@ -268,7 +277,7 @@ func (p *mediaPipeline) markJobStarted(job mediaPipelineJob) {
 }
 
 func (p *mediaPipeline) processJob(worker *mediaPipelineWorker, job mediaPipelineJob) mediaPipelineResult {
-	defer os.Remove(job.InputPath)
+	defer job.removeInput()
 	startEvent := asrLogEvent("transcribe_start", "transcribe", "", job.Record, job.AttachmentIndex, job.Attachment)
 	startEvent.DownloadSeconds = job.DownloadSeconds
 	startEvent.Engine = job.TranscribeOption.EngineName()
@@ -512,7 +521,7 @@ func (p *mediaPipeline) abort() {
 	p.wg.Wait()
 	p.stopResourceMonitor()
 	for job := range p.jobs {
-		_ = os.Remove(job.InputPath)
+		job.removeInput()
 	}
 }
 
