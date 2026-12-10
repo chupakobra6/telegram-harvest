@@ -24,6 +24,7 @@ type coverageReportEvent struct {
 type speechReportReplay struct {
 	span          vadSpeechSegment
 	localizedTail bool
+	provenance    []coverageReportEvent
 }
 
 type speechCoverageReport struct {
@@ -131,6 +132,7 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 			note = "Первичное распознавание зациклилось в интервале без обнаруженной речи; этот текст исключён."
 		}
 		events = append(events, coverageReportEvent{span: replay.span, note: note})
+		events = append(events, replay.provenance...)
 	}
 
 	for _, missing := range unconfirmedSpeechRanges(sourceSpeech, grounded) {
@@ -153,6 +155,27 @@ func reportSpeechSupported(duration, supported float64) bool {
 
 func sparseReportSpeech(text string, supported float64) bool {
 	return supported > reportMaxSecondsPerLexicalUnit*float64(countReportLexicalUnits(text))
+}
+
+// Compare independent decodes using their acoustically supported text.
+// Mixed subtitle credits are also excluded when choosing a replacement.
+func reportWindowSpeechCoverage(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset float64, window vadSpeechSegment, settings WhisperAdaptiveDescriptor) (float64, float64) {
+	var grounded []vadSpeechSegment
+	terminal := terminalBoilerplateStart(decoded.Segments)
+	for _, line := range decoded.Segments[:terminal] {
+		text := strings.TrimSpace(line.Text)
+		normalized := normalizeWhisperHallucination(text)
+		if !isMeaningfulTranscript(text, normalized) || containsSubtitleCredit.MatchString(normalized) ||
+			analyzeWhisperRepetition(text, settings).Extreme {
+			continue
+		}
+		span := vadSpeechSegment{offset + *line.Start, offset + math.Min(*line.End, decoded.Duration)}
+		supported, _ := speechOverlap(span, sourceSpeech)
+		if reportSpeechSupported(span.end-span.start, supported) && !sparseReportSpeech(text, supported) {
+			grounded = append(grounded, span)
+		}
+	}
+	return reportSpeechCoverage(sourceSpeech, grounded, window)
 }
 
 func countReportLexicalUnits(text string) int {

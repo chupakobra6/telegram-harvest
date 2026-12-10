@@ -164,53 +164,45 @@ func planReportSpeechWindows(source []vadSpeechSegment, start, end float64) []va
 	return windows
 }
 
-func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context, wavPath, language string, source []vadSpeechSegment, offset, duration float64, settings WhisperAdaptiveDescriptor) (whisperResponse, int, error) {
+type decodedReportWindow struct {
+	response whisperResponse
+	start    float64 // relative to the trimmed WAV
+}
+
+type reportWindowDecoder func(vadSpeechSegment, string) (decodedReportWindow, error)
+
+func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context, wavPath, language string, source []vadSpeechSegment, offset, duration float64, settings WhisperAdaptiveDescriptor, replay *speechReportReplay) (whisperResponse, int, error) {
 	windows := planReportSpeechWindows(source, offset, offset+duration)
 	combined := whisperResponse{Duration: duration}
 	var transcript strings.Builder
 	attempts := 0
-	decode := func(window vadSpeechSegment) error {
+	var rescueBudget localCoverageBudget
+	decode := func(window vadSpeechSegment, lang string) (decodedReportWindow, error) {
 		attempts++
-		reply, start, err := r.decodeReportSpeechWindowLocked(ctx, wavPath, language,
+		reply, start, err := r.decodeReportSpeechWindowLocked(ctx, wavPath, lang,
 			vadSpeechSegment{window.start - offset, window.end - offset}, settings)
 		if err != nil {
-			return fmt.Errorf("report speech retry at %.3f..%.3fs: %w", window.start, window.end, err)
+			return decodedReportWindow{}, fmt.Errorf("report speech retry at %.3f..%.3fs: %w", window.start, window.end, err)
 		}
-		if len(reply.Segments) == 0 {
-			return nil
-		}
-		for _, segment := range reply.Segments {
-			absoluteStart := start + *segment.Start
-			absoluteEnd := start + math.Min(*segment.End, reply.Duration)
-			segment.Start, segment.End = &absoluteStart, &absoluteEnd
-			combined.Segments = append(combined.Segments, segment)
-		}
-		transcript.WriteString(strings.TrimSpace(reply.Text))
-		transcript.WriteByte('\n')
-		return nil
+		return decodedReportWindow{response: reply, start: start}, nil
 	}
 	for _, window := range windows {
-		err := decode(window)
-		if !errors.Is(err, errReportSpeechWindowLoop) {
-			if err != nil {
-				return whisperResponse{}, 0, err
-			}
-			continue
+		chosen, note, err := chooseReportSpeechWindow(window, source, offset, language, settings, replay.span, &rescueBudget, decode)
+		if err != nil {
+			return whisperResponse{}, 0, err
 		}
-		// Isolate a looping recognition once. Never stitch its repeated
-		// text into the result or spread retries to healthy windows.
-		firstMS := math.Ceil((window.start - offset) * 1000)
-		lastMS := math.Floor((window.end - offset) * 1000)
-		if lastMS-firstMS < 2 {
-			continue
+		if note != "" {
+			replay.provenance = append(replay.provenance, coverageReportEvent{span: window, note: note})
 		}
-		middle := offset + math.Floor((firstMS+lastMS)/2)/1000
-		for _, half := range [2]vadSpeechSegment{{window.start, middle}, {middle, window.end}} {
-			if err := decode(half); err != nil && !errors.Is(err, errReportSpeechWindowLoop) {
-				return whisperResponse{}, 0, err
+		for _, clip := range chosen {
+			for _, segment := range clip.response.Segments {
+				start := clip.start + *segment.Start
+				end := clip.start + math.Min(*segment.End, clip.response.Duration)
+				segment.Start, segment.End = &start, &end
+				combined.Segments = append(combined.Segments, segment)
 			}
-			// A repeated half remains a gap; the final report measures
-			// coverage against the original VAD intervals, including it.
+			transcript.WriteString(strings.TrimSpace(clip.response.Text))
+			transcript.WriteByte('\n')
 		}
 	}
 	combined.Text = strings.TrimSpace(transcript.String())
@@ -218,6 +210,106 @@ func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context
 		return whisperResponse{}, 0, fmt.Errorf("speech window retry did not return usable text")
 	}
 	return combined, attempts, nil
+}
+
+func chooseReportSpeechWindow(window vadSpeechSegment, source []vadSpeechSegment, offset float64, language string, settings WhisperAdaptiveDescriptor, loop vadSpeechSegment, budget *localCoverageBudget, decode reportWindowDecoder) ([]decodedReportWindow, string, error) {
+	initial, err := decode(window, language)
+	if errors.Is(err, errReportSpeechWindowLoop) {
+		parts, err := splitReportSpeechWindow(window, offset, language, decode)
+		return parts, "", err
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	chosen := []decodedReportWindow{initial}
+	if window.start < loop.start || window.end > loop.end ||
+		originalSpeechLanguageLabel(language) == "" || languageCode(initial.response.Language) != language {
+		return chosen, "", nil
+	}
+	covered, detected := reportWindowSpeechCoverage(initial.response, source, offset+initial.start, window, settings)
+	duration := window.end - window.start
+	if covered >= detected*minDetectedSpeechCoveredFraction || !reserveReportWindowRetry(budget, 1, duration) {
+		return chosen, "", nil
+	}
+
+	// A failed forced-language decode of a window does not justify changing
+	// the language of the call. Try the original language just here, then
+	// split the window once if that did not restore usable coverage.
+	auto, err := decode(window, "auto")
+	if err != nil && !errors.Is(err, errReportSpeechWindowLoop) {
+		return nil, "", err
+	}
+	if err == nil {
+		if auto.response.Task != "transcribe" {
+			return nil, "", fmt.Errorf("speech window did not confirm original-language transcription")
+		}
+		autoCovered, _ := reportWindowSpeechCoverage(auto.response, source, offset+auto.start, window, settings)
+		if native := originalSpeechLanguageLabel(auto.response.Language); native != "" && autoCovered > covered && autoCovered >= detected*minDetectedSpeechCoveredFraction {
+			note := "Первый повтор не покрыл обнаруженную речь. Фрагмент распознан с автоопределением исходного языка, без перевода (" + native + ")."
+			return []decodedReportWindow{auto}, note, nil
+		}
+	}
+
+	if !reserveReportWindowRetry(budget, 2, duration) {
+		return chosen, "", nil
+	}
+	parts, err := splitReportSpeechWindow(window, offset, language, decode)
+	if err != nil {
+		return nil, "", err
+	}
+	var splitCovered float64
+	for _, part := range parts {
+		partCovered, _ := reportWindowSpeechCoverage(part.response, source, offset+part.start, window, settings)
+		splitCovered += partCovered
+	}
+	if splitCovered > covered {
+		note := "Первый повтор не покрыл обнаруженную речь. Фрагмент повторно распознан двумя частями."
+		return parts, note, nil
+	}
+	return chosen, "", nil
+}
+
+func reserveReportWindowRetry(budget *localCoverageBudget, clips int, duration float64) bool {
+	// Allow one auto decode and one disjoint split per deficient window.
+	// Count both routes, including attempts whose results are discarded.
+	if budget.clips+clips > localCoverageMaxClipCount || budget.seconds+duration > 2*localCoverageMaxTotalSeconds {
+		return false
+	}
+	budget.clips += clips
+	budget.seconds += duration
+	return true
+}
+
+func splitReportSpeechWindow(window vadSpeechSegment, offset float64, language string, decode reportWindowDecoder) ([]decodedReportWindow, error) {
+	firstMS := math.Ceil((window.start - offset) * 1000)
+	lastMS := math.Floor((window.end - offset) * 1000)
+	if lastMS-firstMS < 2 {
+		return nil, nil
+	}
+	middle := offset + math.Floor((firstMS+lastMS)/2)/1000
+	var parts []decodedReportWindow
+	for _, half := range [2]vadSpeechSegment{{window.start, middle}, {middle, window.end}} {
+		part, err := decode(half, language)
+		if errors.Is(err, errReportSpeechWindowLoop) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		parts = append(parts, part)
+	}
+	return parts, nil
+}
+
+func originalSpeechLanguageLabel(language string) string {
+	switch languageCode(language) {
+	case "en":
+		return "английский"
+	case "ru":
+		return "русский"
+	default:
+		return ""
+	}
 }
 
 func (r *WhisperServerRunner) decodeReportSpeechWindowLocked(ctx context.Context, wavPath, language string, window vadSpeechSegment, settings WhisperAdaptiveDescriptor) (whisperResponse, float64, error) {

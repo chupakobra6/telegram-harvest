@@ -353,7 +353,7 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 		}
 		if found {
 			reportReplay = &speechReportReplay{span: loop}
-			decoded, windowClips, err = r.retryReportSpeechWindowsLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, duration, settings)
+			decoded, windowClips, err = r.retryReportSpeechWindowsLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, duration, settings, reportReplay)
 		} else if first, tail, found := reportUnsupportedTailRun(decoded, sourceSpeech, leadingOffset, duration, lastDetectedSpeechEnd, settings); found {
 			reportReplay = &speechReportReplay{span: vadSpeechSegment{leadingOffset + tail.start, leadingOffset + tail.end}, localizedTail: true}
 			decoded, err = r.retryReportTailRunLocked(ctx, wavPath, decodeRequest.Language, decoded, first, tail, settings)

@@ -28,11 +28,16 @@ func TestReportFullSpeechCoverageRecoversAPathologicalNativeLoop(t *testing.T) {
 		wantMissing bool
 		attempts    int32
 		wantLines   int
+		wantNote    string
+		fixed       bool
 	}{
 		{name: "independent equal phrases are not one loop", attempts: 6, wantLines: 6},
 		{name: "one unrecovered window is annotated", attempts: 6, wantLines: 5, wantMissing: true},
 		{name: "one looping window recovered", attempts: 8, wantLines: 7},
 		{name: "both halves loop", attempts: 8, wantLines: 5, wantMissing: true},
+		{name: "sparse window recovered in its original language", attempts: 7, wantLines: 5, fixed: true, wantNote: "[00:00:20.750–00:00:23.250] Первый повтор не покрыл обнаруженную речь. Фрагмент распознан с автоопределением исходного языка, без перевода (английский)."},
+		{name: "sparse window recovered in separate parts", attempts: 9, wantLines: 7, fixed: true, wantNote: "Фрагмент повторно распознан двумя частями."},
+		{name: "translated window cannot be published", attempts: 4, fixed: true, wantError: "did not confirm transcription"},
 		{name: "only early useful text", attempts: 6, wantError: "text does not support at least half"},
 		{name: "replay has no detected speech support", attempts: 6, wantError: "no usable text supported"},
 		{name: "all windows and halves loop", attempts: 18, wantError: "speech window retry did not return usable text"},
@@ -79,11 +84,12 @@ printf '%s\n' 'Detected 6 speech segments:' \
 				duration := wavPCM16MonoDuration(file.Size)
 				if !strings.HasPrefix(file.Filename, ".asr-report-window-") {
 					fullDecodes.Add(1)
-					_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Text: native, Segments: segments})
+					_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Text: native, Segments: segments, Task: "transcribe", Language: "russian"})
 					return
 				}
 				index := replays.Add(1)
 				wantDuration := 2.5
+				wantLanguage := "ru"
 				switch row.name {
 				case "one looping window recovered", "both halves loop", "half has malformed mapping":
 					if index == 4 || index == 5 {
@@ -93,11 +99,22 @@ printf '%s\n' 'Detected 6 speech segments:' \
 					if index%3 != 1 {
 						wantDuration = 1.25
 					}
+				case "sparse window recovered in its original language", "sparse window recovered in separate parts", "translated window cannot be published":
+					if index == 4 {
+						wantLanguage = "auto"
+					}
+					if row.name == "sparse window recovered in separate parts" && (index == 5 || index == 6) {
+						wantDuration = 1.25
+					}
 				}
-				if duration != wantDuration || req.FormValue("language") != "ru" || req.FormValue("no_timestamps") != "false" || req.FormValue("prompt") != "" {
+				if duration != wantDuration || req.FormValue("language") != wantLanguage || req.FormValue("no_timestamps") != "false" ||
+					req.FormValue("prompt") != "" || req.FormValue("translate") != "false" {
 					t.Errorf("invalid independent window: duration=%.3f, settings=%v", duration, req.MultipartForm.Value)
 				}
-				reply := whisperResponse{Duration: duration}
+				reply := whisperResponse{Duration: duration, Task: "transcribe"}
+				if row.fixed {
+					reply.Language = "russian"
+				}
 				switch {
 				case row.name == "only early useful text" && index > 1, row.name == "one unrecovered window is annotated" && index == 3:
 					// A structurally valid but empty recognition remains a gap.
@@ -112,6 +129,18 @@ printf '%s\n' 'Detected 6 speech segments:' \
 				case row.name == "replay has malformed mapping", row.name == "half has malformed mapping" && index == 4:
 					reply.Text = good + " Нет метки."
 					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, duration-.25, good)}
+				case row.fixed && index == 3,
+					row.name == "sparse window recovered in separate parts" && index == 4:
+					reply.Language = "russian"
+					reply.Text = "Корректор А.Кулакова."
+					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, duration-.25, reply.Text)}
+				case (row.name == "sparse window recovered in its original language" || row.name == "translated window cannot be published") && index == 4:
+					reply.Language = "english"
+					if row.name == "translated window cannot be published" {
+						reply.Task = "translate"
+					}
+					reply.Text = "This is the original English."
+					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, duration-.25, reply.Text)}
 				default:
 					reply.Text = good
 					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, duration-.25, good)}
@@ -121,6 +150,9 @@ printf '%s\n' 'Detected 6 speech segments:' \
 			defer server.Close()
 			opts := ProductionOptions(filepath.Join(dir, "whisper-server"), ProductionModelFile, ProductionSpeechGateFile, ffmpeg, nil)
 			opts.ReportFullSpeechCoverage = true
+			if row.fixed {
+				opts.Language = "ru"
+			}
 			runner := &WhisperServerRunner{opts: opts, cmd: &exec.Cmd{}, baseURL: server.URL, client: server.Client()}
 			output := filepath.Join(dir, "output.txt")
 			result, err := runner.RunDetailed(t.Context(), filepath.Join(dir, "input.mp4"), output)
@@ -145,8 +177,13 @@ printf '%s\n' 'Detected 6 speech segments:' \
 			}
 			if strings.Contains(result.Text, loop) || strings.Count(result.Text, good) != row.wantLines ||
 				!strings.Contains(result.Text, "[00:00:11.000–00:00:53.000] Первичное распознавание зациклилось") ||
+				!strings.Contains(result.Text, row.wantNote) ||
 				(strings.Contains(result.Text, "[00:00:21.000–00:00:23.000] Обнаружена речь") != row.wantMissing) {
 				t.Fatalf("unexpected recovered text:\n%s", result.Text)
+			}
+			if row.name == "sparse window recovered in its original language" &&
+				(!strings.Contains(result.Text, "This is the original English.") || strings.Contains(result.Text, "Корректор А.Кулакова.")) {
+				t.Fatalf("language fallback replaced neither the source words nor the boilerplate:\n%s", result.Text)
 			}
 		})
 	}
@@ -168,6 +205,35 @@ func TestReportSpeechWindowsAreShortDisjointAndRetainDetectedSpeech(t *testing.T
 		if covered != interval.end-interval.start {
 			t.Fatalf("window plan lost detected speech: %+v with %.3fs covered", interval, covered)
 		}
+	}
+}
+
+func TestReportSparseWindowRespectsLocalRetryBudgetAndLoopBounds(t *testing.T) {
+	window := vadSpeechSegment{1, 21}
+	speech := []vadSpeechSegment{window}
+	settings := ProductionWhisperAdaptive().normalized()
+	for _, row := range []struct {
+		name   string
+		loop   vadSpeechSegment
+		budget localCoverageBudget
+	}{
+		{"attempt limit", window, localCoverageBudget{clips: localCoverageMaxClipCount}},
+		{"audio limit", window, localCoverageBudget{seconds: 2 * localCoverageMaxTotalSeconds}},
+		{"crosses original loop boundary", vadSpeechSegment{2, 21}, localCoverageBudget{}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			attempts := 0
+			reply := whisperResponse{Duration: 20, Language: "russian", Task: "transcribe", Text: "Алло.",
+				Segments: []whisperSegment{coverageFixtureSegment(0, 20, "Алло.")}}
+			decode := func(span vadSpeechSegment, language string) (decodedReportWindow, error) {
+				attempts++
+				return decodedReportWindow{response: reply, start: span.start}, nil
+			}
+			got, note, err := chooseReportSpeechWindow(window, speech, 0, "ru", settings, row.loop, &row.budget, decode)
+			if err != nil || len(got) != 1 || attempts != 1 || note != "" {
+				t.Fatalf("local retries must not escape limits: got=%v attempts=%d note=%q error=%v", got, attempts, note, err)
+			}
+		})
 	}
 }
 
