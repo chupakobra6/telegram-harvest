@@ -220,6 +220,67 @@ func TestReportSubtitleTailRunIsBoundedAndNeedsDetectedSpeech(t *testing.T) {
 	}
 }
 
+func TestReportLeadingBoilerplateRunNeedsAWholeAnomalousPrefix(t *testing.T) {
+	const phrase = "Продолжение следует."
+	for _, row := range []struct {
+		name   string
+		prefix []whisperSegment
+		speech []vadSpeechSegment
+		want   bool
+	}{
+		{name: "anomalous known prefix",
+			prefix: []whisperSegment{coverageFixtureSegment(1, 7, phrase), coverageFixtureSegment(7, 9, phrase+phrase), coverageFixtureSegment(9, 10, phrase)},
+			speech: []vadSpeechSegment{{2, 4}}, want: true},
+		{name: "ordinary speech with a short repeated phrase",
+			prefix: []whisperSegment{coverageFixtureSegment(0, 1, phrase), coverageFixtureSegment(1, 2, phrase), coverageFixtureSegment(2, 3, phrase)},
+			speech: []vadSpeechSegment{{0, 3}}},
+		{name: "unrelated real words stop the prefix",
+			prefix: []whisperSegment{coverageFixtureSegment(0, 7, phrase+" Но завтра."), coverageFixtureSegment(7, 9, phrase), coverageFixtureSegment(9, 10, phrase)},
+			speech: []vadSpeechSegment{{2, 4}}},
+		{name: "known prefix with no speech is not a recovery trigger",
+			prefix: []whisperSegment{coverageFixtureSegment(0, 7, phrase), coverageFixtureSegment(7, 9, phrase), coverageFixtureSegment(9, 10, phrase)},
+			speech: []vadSpeechSegment{{12, 14}}},
+		{name: "single known phrase does not launch a full retry",
+			prefix: []whisperSegment{coverageFixtureSegment(0, 10, phrase)},
+			speech: []vadSpeechSegment{{2, 4}}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			decoded := whisperResponse{Duration: 20, Segments: append(row.prefix, coverageFixtureSegment(12, 14, "Другие слова."))}
+			span, found := reportLeadingBoilerplateRun(decoded, row.speech, 0, decoded.Duration)
+			if found != row.want || (found && span != (vadSpeechSegment{0, 10})) {
+				t.Fatalf("leading run = %+v, found=%t, want=%t", span, found, row.want)
+			}
+		})
+	}
+}
+
+func TestLeadingBoilerplateIsNotAReplacementLanguageVote(t *testing.T) {
+	window := vadSpeechSegment{0, 10}
+	speech := []vadSpeechSegment{{.25, 4}}
+	regions := []speechReplayRegion{{window, speechReplayLeadingBoilerplate}}
+	var langs []string
+	restored := "Вопрос о содержании первой части встречи."
+	decode := func(_ vadSpeechSegment, language string) (decodedReportWindow, error) {
+		langs = append(langs, language)
+		reply := whisperResponse{Language: "ru", Task: "transcribe", Duration: 10}
+		if language == "auto" {
+			reply.Text = restored
+			reply.Segments = []whisperSegment{coverageFixtureSegment(.25, 4, restored)}
+		} else {
+			first := coverageFixtureSegment(.25, 3, "Продолжение следует.")
+			second := coverageFixtureSegment(3, 4, "Добрый день.")
+			reply.Text = first.Text + "\n" + second.Text
+			reply.Segments = []whisperSegment{first, second}
+		}
+		return decodedReportWindow{response: reply}, nil
+	}
+	var budget localCoverageBudget
+	chosen, note, err := chooseReportSpeechWindow(window, speech, 0, "ru", ProductionWhisperAdaptive().normalized(), regions, &budget, decode)
+	if err != nil || len(chosen) != 1 || chosen[0].response.Text != restored || note == "" || strings.Join(langs, ",") != "ru,auto" {
+		t.Fatalf("repeated boilerplate prevented source-language recovery: languages=%v chosen=%+v note=%q err=%v", langs, chosen, note, err)
+	}
+}
+
 func TestReportSpeechWindowsAreShortDisjointAndRetainDetectedSpeech(t *testing.T) {
 	speech := []vadSpeechSegment{{1, 2}, {4, 6}, {9.25, 70}, {82, 83}}
 	windows := planReportSpeechWindows(speech, 0, 85)
@@ -260,7 +321,7 @@ func TestReportSparseWindowRespectsLocalRetryBudgetAndLoopBounds(t *testing.T) {
 				attempts++
 				return decodedReportWindow{response: reply, start: span.start}, nil
 			}
-			got, note, err := chooseReportSpeechWindow(window, speech, 0, "ru", settings, row.loop, &row.budget, decode)
+			got, note, err := chooseReportSpeechWindow(window, speech, 0, "ru", settings, []speechReplayRegion{{span: row.loop}}, &row.budget, decode)
 			if err != nil || len(got) != 1 || attempts != 1 || note != "" {
 				t.Fatalf("local retries must not escape limits: got=%v attempts=%d note=%q error=%v", got, attempts, note, err)
 			}
@@ -272,7 +333,7 @@ func TestReportExactLoopWithoutDetectedSpeechDoesNotInvalidateSupportedSpeech(t 
 	const phrase = "Заканчиваем разговор на сегодня."
 	decoded := whisperResponse{Duration: 60, Text: phrase, Segments: []whisperSegment{coverageFixtureSegment(1, 3, phrase)}}
 	sourceSpeech := []vadSpeechSegment{{1, 3}}
-	replay := &speechReportReplay{span: vadSpeechSegment{20, 40}}
+	replay := &speechReportReplay{regions: []speechReplayRegion{{span: vadSpeechSegment{20, 40}}}}
 	report, err := annotateUnconfirmedSpeech(decoded, sourceSpeech, 0, 60, ProductionWhisperAdaptive().normalized(), replay)
 	if err != nil || !strings.Contains(report.text, phrase) || !strings.Contains(report.text, "в интервале без обнаруженной речи") {
 		t.Fatalf("loop outside detected speech must not invalidate the grounded report: %v\n%s", err, report.text)
@@ -312,7 +373,7 @@ func TestReportSpeechWindowRecoveryDoesNotCountOneWordOverLongSpeech(t *testing.
 				decoded.Segments = append(decoded.Segments, coverageFixtureSegment(60, 80, good))
 			}
 			loop := vadSpeechSegment{first.start, end}
-			generated, err := annotateUnconfirmedSpeech(decoded, intervals, 0, end, settings, &speechReportReplay{span: loop})
+			generated, err := annotateUnconfirmedSpeech(decoded, intervals, 0, end, settings, &speechReportReplay{regions: []speechReplayRegion{{span: loop}}})
 			report := generated.text
 			if row.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), row.wantErr) || report != "" {

@@ -21,11 +21,39 @@ type coverageReportEvent struct {
 	note string
 }
 
+type speechReplayCause int
+
+const (
+	speechReplayNativeLoop speechReplayCause = iota
+	speechReplayUnsupportedTail
+	speechReplaySubtitleTail
+	speechReplayLeadingBoilerplate
+)
+
+type speechReplayRegion struct {
+	span  vadSpeechSegment
+	cause speechReplayCause
+}
+
 type speechReportReplay struct {
-	span          vadSpeechSegment
-	localizedTail bool
-	subtitleTail  bool
-	provenance    []coverageReportEvent
+	regions    []speechReplayRegion
+	provenance []coverageReportEvent
+}
+
+func (replay *speechReportReplay) has(cause speechReplayCause) bool {
+	if replay == nil {
+		return false
+	}
+	return slices.ContainsFunc(replay.regions, func(region speechReplayRegion) bool { return region.cause == cause })
+}
+
+func repeatedLeadingBoilerplate(regions []speechReplayRegion, span vadSpeechSegment, line string) bool {
+	for _, region := range regions {
+		if region.cause == speechReplayLeadingBoilerplate && span.start < region.span.end && span.end > region.span.start {
+			return isReportBoilerplateLine(line)
+		}
+	}
+	return false
 }
 
 type speechCoverageReport struct {
@@ -41,6 +69,10 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 	var grounded []vadSpeechSegment
 	var groundedText []string
 	var removed []string
+	var replayRegions []speechReplayRegion
+	if replay != nil {
+		replayRegions = replay.regions
+	}
 	terminal := terminalBoilerplateStart(decoded.Segments)
 	firstSpeech := 0
 	for index, segment := range decoded.Segments {
@@ -61,7 +93,7 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 		}
 		supported, largestGap := speechOverlap(span, sourceSpeech[firstSpeech:])
 		normalized := normalizeWhisperHallucination(line)
-		if index >= terminal || wholeSubtitleCredits.MatchString(normalized) {
+		if index >= terminal || wholeSubtitleCredits.MatchString(normalized) || repeatedLeadingBoilerplate(replayRegions, span, line) {
 			removed = append(removed, line)
 			if supported > 0 {
 				events = append(events, coverageReportEvent{span: span, note: "Вместо речи распознана шаблонная фраза; текст не подтверждён."})
@@ -122,19 +154,26 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 	} else {
 		// Independently validated windows are not one contiguous decode: don't
 		// fabricate a repetition by concatenating short phrases from separate clips.
-		covered, detected := reportSpeechCoverage(sourceSpeech, grounded, replay.span)
-		if covered < detected*minDetectedSpeechCoveredFraction {
-			return speechCoverageReport{}, fmt.Errorf("speech window retry did not ground enough detected speech in the original loop at %.3f..%.3fs (%.3fs covered of %.3fs detected)", replay.span.start, replay.span.end, covered, detected)
+		for _, region := range replay.regions {
+			covered, detected := reportSpeechCoverage(sourceSpeech, grounded, region.span)
+			if covered < detected*minDetectedSpeechCoveredFraction {
+				return speechCoverageReport{}, fmt.Errorf("speech window retry did not ground enough detected speech in the original loop at %.3f..%.3fs (%.3fs covered of %.3fs detected)", region.span.start, region.span.end, covered, detected)
+			}
+			note := "Первичное распознавание зациклилось. Текст восстановлен независимыми фрагментами; оставшиеся пропуски отмечены отдельно."
+			switch region.cause {
+			case speechReplayLeadingBoilerplate:
+				note = "В начале первичного ответа повторялись шаблонные фразы вместо обнаруженной речи. Текст восстановлен независимыми фрагментами; оставшиеся пропуски отмечены отдельно."
+			case speechReplaySubtitleTail:
+				note = "В конце первичного ответа повторялись шаблонные титры. Хвост распознан независимыми фрагментами; оставшиеся пропуски отмечены отдельно."
+			case speechReplayUnsupportedTail:
+				note = "В первичном ответе были неподтверждённые повторы. Хвост распознан отдельно; обнаруженная речь без подтверждённого текста отмечена ниже."
+			case speechReplayNativeLoop:
+				if detected == 0 {
+					note = "Первичное распознавание зациклилось в интервале без обнаруженной речи; этот текст исключён."
+				}
+			}
+			events = append(events, coverageReportEvent{span: region.span, note: note})
 		}
-		note := "Первичное распознавание зациклилось. Текст восстановлен независимыми фрагментами; оставшиеся пропуски отмечены отдельно."
-		if replay.subtitleTail {
-			note = "В конце первичного ответа повторялись шаблонные титры. Хвост распознан независимыми фрагментами; оставшиеся пропуски отмечены отдельно."
-		} else if replay.localizedTail {
-			note = "В первичном ответе были неподтверждённые повторы. Хвост распознан отдельно; обнаруженная речь без подтверждённого текста отмечена ниже."
-		} else if detected == 0 {
-			note = "Первичное распознавание зациклилось в интервале без обнаруженной речи; этот текст исключён."
-		}
-		events = append(events, coverageReportEvent{span: replay.span, note: note})
 		events = append(events, replay.provenance...)
 	}
 
@@ -162,17 +201,17 @@ func sparseReportSpeech(text string, supported float64) bool {
 
 // Compare independent decodes using their acoustically supported text.
 // Mixed subtitle credits are also excluded when choosing a replacement.
-func reportWindowSpeechCoverage(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset float64, window vadSpeechSegment, settings WhisperAdaptiveDescriptor) (float64, float64) {
+func reportWindowSpeechCoverage(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset float64, window vadSpeechSegment, settings WhisperAdaptiveDescriptor, regions []speechReplayRegion) (float64, float64) {
 	var grounded []vadSpeechSegment
 	terminal := terminalBoilerplateStart(decoded.Segments)
 	for _, line := range decoded.Segments[:terminal] {
 		text := strings.TrimSpace(line.Text)
 		normalized := normalizeWhisperHallucination(text)
+		span := vadSpeechSegment{offset + *line.Start, offset + math.Min(*line.End, decoded.Duration)}
 		if !isMeaningfulTranscript(text, normalized) || containsSubtitleCredit.MatchString(normalized) ||
-			analyzeWhisperRepetition(text, settings).Extreme {
+			repeatedLeadingBoilerplate(regions, span, text) || analyzeWhisperRepetition(text, settings).Extreme {
 			continue
 		}
-		span := vadSpeechSegment{offset + *line.Start, offset + math.Min(*line.End, decoded.Duration)}
 		supported, _ := speechOverlap(span, sourceSpeech)
 		if reportSpeechSupported(span.end-span.start, supported) && !sparseReportSpeech(text, supported) {
 			grounded = append(grounded, span)

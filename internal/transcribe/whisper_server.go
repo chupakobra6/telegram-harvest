@@ -387,12 +387,13 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	var reportReplay *speechReportReplay
 	windowClips := 0
 	if r.opts.ReportFullSpeechCoverage && (err == nil || coverageGap > settings.TrailingCoverageToleranceSeconds) {
+		head, headBoilerplate := reportLeadingBoilerplateRun(decoded, sourceSpeech, leadingOffset, duration)
 		first, tail, subtitleTail := reportSubtitleTailRun(decoded, sourceSpeech, leadingOffset, duration)
 		loop, loopFound, loopErr := reportNativeLoopSpan(decoded, leadingOffset, duration, settings)
 		if loopErr != nil {
 			return "", nil, loopErr
 		}
-		if subtitleTail && loopFound && loop.start >= tail.start {
+		if !headBoilerplate && subtitleTail && loopFound && loop.start >= tail.start {
 			// A stronger cycle in the credits can hide a separate earlier
 			// cycle. Do not retain a pathological native prefix.
 			prefix := decoded
@@ -404,17 +405,36 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 				loop = earlier
 			}
 		}
-		if subtitleTail && (!loopFound || loop.start >= tail.start) {
+		if headBoilerplate {
 			if !timedResponseTextMatches(decoded) {
 				return "", nil, fmt.Errorf("unconfirmed transcript does not match timestamped segments")
 			}
-			reportReplay = &speechReportReplay{span: tail, subtitleTail: true}
+			// A damaged beginning is not safe to keep as a native prefix.
+			// Decode independent windows and require evidence in each
+			// affected region, including a separate damaged ending.
+			reportReplay = &speechReportReplay{regions: []speechReplayRegion{{head, speechReplayLeadingBoilerplate}}}
+			if subtitleTail {
+				reportReplay.regions = append(reportReplay.regions, speechReplayRegion{tail, speechReplaySubtitleTail})
+			} else if _, trailing, found := reportUnsupportedTailRun(decoded, sourceSpeech, leadingOffset, duration, lastDetectedSpeechEnd, settings); found && trailing.end+leadingOffset > head.end {
+				span := vadSpeechSegment{leadingOffset + trailing.start, leadingOffset + trailing.end}
+				reportReplay.regions = append(reportReplay.regions, speechReplayRegion{span, speechReplayUnsupportedTail})
+			}
+			if loopFound && loop.end > head.end && (!subtitleTail || loop.start < tail.start) {
+				reportReplay.regions = append(reportReplay.regions, speechReplayRegion{loop, speechReplayNativeLoop})
+			}
+			decoded, windowClips, err = r.retryReportSpeechWindowsLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, duration, settings, reportReplay, nil)
+		} else if subtitleTail && (!loopFound || loop.start >= tail.start) {
+			if !timedResponseTextMatches(decoded) {
+				return "", nil, fmt.Errorf("unconfirmed transcript does not match timestamped segments")
+			}
+			reportReplay = &speechReportReplay{regions: []speechReplayRegion{{tail, speechReplaySubtitleTail}}}
 			decoded, windowClips, err = r.retryReportSpeechWindowsLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, duration, settings, reportReplay, decoded.Segments[:first])
 		} else if loopFound {
-			reportReplay = &speechReportReplay{span: loop}
+			reportReplay = &speechReportReplay{regions: []speechReplayRegion{{loop, speechReplayNativeLoop}}}
 			decoded, windowClips, err = r.retryReportSpeechWindowsLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, duration, settings, reportReplay, nil)
 		} else if first, tail, found := reportUnsupportedTailRun(decoded, sourceSpeech, leadingOffset, duration, lastDetectedSpeechEnd, settings); found {
-			reportReplay = &speechReportReplay{span: vadSpeechSegment{leadingOffset + tail.start, leadingOffset + tail.end}, localizedTail: true}
+			span := vadSpeechSegment{leadingOffset + tail.start, leadingOffset + tail.end}
+			reportReplay = &speechReportReplay{regions: []speechReplayRegion{{span, speechReplayUnsupportedTail}}}
 			decoded, err = r.retryReportTailRunLocked(ctx, wavPath, decodeRequest.Language, decoded, first, tail, settings)
 			windowClips = 1
 		}
@@ -422,7 +442,7 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 			if err != nil {
 				return "", nil, err
 			}
-			if reportReplay.localizedTail && len(decoded.Segments) > 0 {
+			if len(reportReplay.regions) == 1 && reportReplay.has(speechReplayUnsupportedTail) && len(decoded.Segments) > 0 {
 				if _, _, found := reportUnsupportedTailRun(decoded, sourceSpeech, leadingOffset, duration, lastDetectedSpeechEnd, settings); found {
 					return "", nil, fmt.Errorf("speech tail still contains unsupported repetition after independent retry")
 				}
@@ -474,7 +494,8 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	diagnostics.LanguageDetectionSeconds = languageDetectionDuration.Seconds()
 	diagnostics.InitialPromptApplied = decodeRequest.InitialPrompt != ""
 	diagnostics.SpeechWindowRecoveryClips = windowClips
-	diagnostics.SubtitleTailRecoveryApplied = reportReplay != nil && reportReplay.subtitleTail
+	diagnostics.SubtitleTailRecoveryApplied = reportReplay.has(speechReplaySubtitleTail)
+	diagnostics.LeadingBoilerplateRecoveryApplied = reportReplay.has(speechReplayLeadingBoilerplate)
 	terminal := strings.TrimSpace(decoded.Segments[len(decoded.Segments)-1].Text)
 	if strictRecovery {
 		raw := strings.TrimSpace(decoded.Text)

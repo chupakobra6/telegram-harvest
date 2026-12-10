@@ -62,6 +62,54 @@ func joinReportSegmentText(segments []whisperSegment) string {
 	return strings.TrimSpace(joined.String())
 }
 
+// Do not treat a short stock phrase on its own as proof of corruption. A
+// leading run is suspicious when it repeatedly substitutes standalone known
+// phrases for positive speech evidence and at least one segment cannot
+// support its timing or lexical density.
+func reportLeadingBoilerplateRun(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset, duration float64) (vadSpeechSegment, bool) {
+	first, count := 0.0, 0
+	var end float64
+	implausible := false
+	for _, segment := range decoded.Segments {
+		if !isReportBoilerplateLine(segment.Text) {
+			break
+		}
+		span := vadSpeechSegment{offset + *segment.Start, offset + math.Min(*segment.End, duration)}
+		if count == 0 {
+			first = span.start
+		}
+		end = span.end
+		count++
+		supported, largestGap := speechOverlap(span, sourceSpeech)
+		implausible = implausible || supported > 0 &&
+			(sparseReportSpeech(segment.Text, supported) || hasUnsupportedTranscriptPause(span.end-span.start, supported, largestGap))
+	}
+	supported, _ := speechOverlap(vadSpeechSegment{first, end}, sourceSpeech)
+	// A damaged prefix also cannot verify earlier detected speech for
+	// which the first decode returned no segment at all.
+	return vadSpeechSegment{offset, end}, count >= 3 && implausible && supported >= fullSpeechCoverageToleranceSeconds
+}
+
+func isReportBoilerplateLine(text string) bool {
+	normalized := normalizeWhisperHallucination(text)
+	if wholeSubtitleCredits.MatchString(normalized) {
+		return true
+	}
+	for known := range whisperTerminalHallucinations {
+		for remainder := normalized; remainder != ""; {
+			next, found := strings.CutPrefix(remainder, known)
+			if !found || (next != "" && next[0] != ' ') {
+				break
+			}
+			if next == "" {
+				return true
+			}
+			remainder = next[1:]
+		}
+	}
+	return false
+}
+
 // A run of standalone subtitle credits can reach the last timestamp without
 // transcribing any of the detected speech, and short credits do not always
 // meet the general token-loop threshold. Never replay a silent credit run.
@@ -205,8 +253,8 @@ type reportWindowDecoder func(vadSpeechSegment, string) (decodedReportWindow, er
 
 func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context, wavPath, language string, source []vadSpeechSegment, offset, duration float64, settings WhisperAdaptiveDescriptor, replay *speechReportReplay, prefix []whisperSegment) (whisperResponse, int, error) {
 	start, end := offset, offset+duration
-	if replay.subtitleTail {
-		start, end = replay.span.start, replay.span.end
+	if len(replay.regions) == 1 && replay.regions[0].cause == speechReplaySubtitleTail {
+		start, end = replay.regions[0].span.start, replay.regions[0].span.end
 	}
 	windows := planReportSpeechWindows(source, start, end)
 	combined := whisperResponse{Duration: duration, Segments: append([]whisperSegment(nil), prefix...)}
@@ -227,7 +275,7 @@ func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context
 		return decodedReportWindow{response: reply, start: start}, nil
 	}
 	for _, window := range windows {
-		chosen, note, err := chooseReportSpeechWindow(window, source, offset, language, settings, replay.span, &rescueBudget, decode)
+		chosen, note, err := chooseReportSpeechWindow(window, source, offset, language, settings, replay.regions, &rescueBudget, decode)
 		if err != nil {
 			return whisperResponse{}, 0, err
 		}
@@ -252,7 +300,7 @@ func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context
 	return combined, attempts, nil
 }
 
-func chooseReportSpeechWindow(window vadSpeechSegment, source []vadSpeechSegment, offset float64, language string, settings WhisperAdaptiveDescriptor, loop vadSpeechSegment, budget *localCoverageBudget, decode reportWindowDecoder) ([]decodedReportWindow, string, error) {
+func chooseReportSpeechWindow(window vadSpeechSegment, source []vadSpeechSegment, offset float64, language string, settings WhisperAdaptiveDescriptor, regions []speechReplayRegion, budget *localCoverageBudget, decode reportWindowDecoder) ([]decodedReportWindow, string, error) {
 	initial, err := decode(window, language)
 	if errors.Is(err, errReportSpeechWindowLoop) {
 		parts, err := splitReportSpeechWindow(window, offset, language, decode)
@@ -262,11 +310,14 @@ func chooseReportSpeechWindow(window vadSpeechSegment, source []vadSpeechSegment
 		return nil, "", err
 	}
 	chosen := []decodedReportWindow{initial}
-	if window.start < loop.start || window.end > loop.end ||
+	withinRecoveryRegion := slices.ContainsFunc(regions, func(region speechReplayRegion) bool {
+		return window.start >= region.span.start && window.end <= region.span.end
+	})
+	if !withinRecoveryRegion ||
 		originalSpeechLanguageLabel(language) == "" || languageCode(initial.response.Language) != language {
 		return chosen, "", nil
 	}
-	covered, detected := reportWindowSpeechCoverage(initial.response, source, offset+initial.start, window, settings)
+	covered, detected := reportWindowSpeechCoverage(initial.response, source, offset+initial.start, window, settings, regions)
 	duration := window.end - window.start
 	if covered >= detected*minDetectedSpeechCoveredFraction || !reserveReportWindowRetry(budget, 1, duration) {
 		return chosen, "", nil
@@ -283,7 +334,7 @@ func chooseReportSpeechWindow(window vadSpeechSegment, source []vadSpeechSegment
 		if auto.response.Task != "transcribe" {
 			return nil, "", fmt.Errorf("speech window did not confirm original-language transcription")
 		}
-		autoCovered, _ := reportWindowSpeechCoverage(auto.response, source, offset+auto.start, window, settings)
+		autoCovered, _ := reportWindowSpeechCoverage(auto.response, source, offset+auto.start, window, settings, regions)
 		if native := originalSpeechLanguageLabel(auto.response.Language); native != "" && autoCovered > covered && autoCovered >= detected*minDetectedSpeechCoveredFraction {
 			note := "Первый повтор не покрыл обнаруженную речь. Фрагмент распознан с автоопределением исходного языка, без перевода (" + native + ")."
 			return []decodedReportWindow{auto}, note, nil
@@ -299,7 +350,7 @@ func chooseReportSpeechWindow(window vadSpeechSegment, source []vadSpeechSegment
 	}
 	var splitCovered float64
 	for _, part := range parts {
-		partCovered, _ := reportWindowSpeechCoverage(part.response, source, offset+part.start, window, settings)
+		partCovered, _ := reportWindowSpeechCoverage(part.response, source, offset+part.start, window, settings, regions)
 		splitCovered += partCovered
 	}
 	if splitCovered > covered {

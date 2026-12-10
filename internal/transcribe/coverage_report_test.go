@@ -32,6 +32,14 @@ func TestReportFullSpeechCoverageFromSingleNativeDecode(t *testing.T) {
 		twoPhraseRun = append(twoPhraseRun, coverageFixtureSegment(float64(530+i*35)/100, float64(565+i*35)/100, line))
 	}
 	twoPhraseRun = append(twoPhraseRun, right, tail)
+	boilerplateHeadAndTail := []whisperSegment{
+		coverageFixtureSegment(0, 2.8, "Продолжение следует."),
+		coverageFixtureSegment(2.8, 4, "Продолжение следует. Продолжение следует."),
+		coverageFixtureSegment(4, 6, "Продолжение следует."),
+		right,
+		coverageFixtureSegment(15, 17, "Добавил субтитры DimaTorzok"),
+		coverageFixtureSegment(17, 20, "Добавил субтитры DimaTorzok"),
+	}
 	for _, row := range []struct {
 		name             string
 		segments         []whisperSegment
@@ -40,6 +48,9 @@ func TestReportFullSpeechCoverageFromSingleNativeDecode(t *testing.T) {
 		wantCovered      bool
 		wantTail         bool
 		wantSubtitleTail bool
+		wantLeadingRetry bool
+		emptyHead        bool
+		headBoilerplate  bool
 	}{
 		{name: "verified receipt is unchanged", segments: []whisperSegment{first, left, right, tail}, wantCovered: true},
 		{name: "failed tail recovery keeps usable native draft", segments: []whisperSegment{first, left, right}, wantNote: "[00:00:16.000–00:00:17.000] Обнаружена речь"},
@@ -50,8 +61,19 @@ func TestReportFullSpeechCoverageFromSingleNativeDecode(t *testing.T) {
 		{name: "terminal credits cannot claim the duration of real speech",
 			segments: []whisperSegment{first, left,
 				coverageFixtureSegment(9, 15, "Добавил субтитры DimaTorzok"),
-				coverageFixtureSegment(15, 20, "Добавил субтитры DimaTorzok")},
+				coverageFixtureSegment(15, 20, "Субтитры делал DimaTorzok")},
 			wantSubtitleTail: true, wantNote: "[00:00:09.000–00:00:20.000] В конце первичного ответа повторялись шаблонные титры."},
+		{name: "greeting with the same name stays unchanged", segments: []whisperSegment{first, left, right,
+			coverageFixtureSegment(16, 17, "Привет, DimaTorzok, рад видеть.")}, wantCovered: true},
+		{name: "replay restores both damaged ends", segments: boilerplateHeadAndTail, wantLeadingRetry: true, wantSubtitleTail: true,
+			wantNote: "[00:00:00.000–00:00:06.000] В начале первичного ответа повторялись шаблонные фразы"},
+		{name: "a damaged head recovers even with a healthy tail", wantLeadingRetry: true,
+			segments: []whisperSegment{boilerplateHeadAndTail[0], boilerplateHeadAndTail[1], boilerplateHeadAndTail[2], right, tail},
+			wantNote: "[00:00:00.000–00:00:06.000] В начале первичного ответа повторялись шаблонные фразы"},
+		{name: "grounded tail does not compensate for an empty head", segments: boilerplateHeadAndTail, wantLeadingRetry: true, wantSubtitleTail: true,
+			emptyHead: true, wantError: "speech window retry did not ground enough detected speech in the original loop at 0.000..6.000"},
+		{name: "repeated boilerplate is not head coverage", segments: boilerplateHeadAndTail, wantLeadingRetry: true, wantSubtitleTail: true,
+			headBoilerplate: true, wantError: "speech window retry did not ground enough detected speech in the original loop at 0.000..6.000"},
 		{name: "the same phrases supported by audio remain intact", segments: twoPhraseRun, wantCovered: true},
 		{name: "long native pause with inconsistent replay", segments: []whisperSegment{first, middle, tail}, wantNote: "[00:00:02.000–00:00:15.000] Текст или его границы не удалось подтвердить"},
 		{name: "unsupported ordinary text stays visible", segments: []whisperSegment{first, left, coverageFixtureSegment(6, 8, "Сомнительная фраза."), right, tail}, wantNote: "[00:00:06.000–00:00:08.000] По этим меткам речь не подтверждена"},
@@ -137,7 +159,22 @@ esac
 				}
 				replays.Add(1)
 				if strings.HasPrefix(header.Filename, ".asr-report-window-") {
-					if row.wantSubtitleTail {
+					if row.wantLeadingRetry && duration == 5.5 {
+						reply := whisperResponse{Duration: duration}
+						if !row.emptyHead {
+							reply.Text = first.Text + "\n" + left.Text
+							reply.Segments = []whisperSegment{first, left}
+						}
+						if row.headBoilerplate {
+							repeated := coverageFixtureSegment(.2, 1, "Продолжение следует.")
+							reply.Text = repeated.Text
+							reply.Segments = []whisperSegment{repeated, coverageFixtureSegment(3, 5.25, repeated.Text)}
+							reply.Text += "\n" + repeated.Text
+						}
+						_ = json.NewEncoder(w).Encode(reply)
+						return
+					}
+					if row.wantSubtitleTail || row.wantLeadingRetry {
 						if duration != 7.86 || req.FormValue("prompt") != "" {
 							t.Errorf("unexpected subtitle tail retry: duration=%.3fs form=%v", duration, req.MultipartForm.Value)
 						}
@@ -185,6 +222,7 @@ esac
 			if err != nil || !result.SpeechDetected || result.Diagnostics == nil ||
 				result.Diagnostics.FullSpeechCoverageValidated != row.wantCovered ||
 				result.Diagnostics.SubtitleTailRecoveryApplied != row.wantSubtitleTail ||
+				result.Diagnostics.LeadingBoilerplateRecoveryApplied != row.wantLeadingRetry ||
 				result.Diagnostics.SpeechCoverageUnconfirmed == row.wantCovered ||
 				result.Diagnostics.SourceAudioDurationSeconds != 20 {
 				t.Fatalf("report = %+v, %v", result, err)
@@ -204,9 +242,17 @@ esac
 						t.Fatalf("localized retry did not replace only the unconfirmed tail: replays=%d\n%s", replays.Load(), result.Text)
 					}
 				}
-				if row.wantSubtitleTail {
+				if row.wantSubtitleTail || row.wantLeadingRetry {
 					wantLines = []string{first.Text, left.Text, right.Text, tail.Text}
-					if replays.Load() != 1 || result.Diagnostics.SpeechWindowRecoveryClips != 1 ||
+					wantClips := int32(1)
+					if row.wantLeadingRetry {
+						wantClips = 2
+						if strings.Contains(result.Text, "[00:00:15.000–00:00:20.000] В конце первичного ответа повторялись шаблонные титры.") != row.wantSubtitleTail ||
+							strings.Contains(result.Text, "Продолжение следует") {
+							t.Fatalf("replayed report lacks tail evidence or kept the failed beginning:\n%s", result.Text)
+						}
+					}
+					if replays.Load() != wantClips || result.Diagnostics.SpeechWindowRecoveryClips != int(wantClips) ||
 						strings.Contains(result.Text, "DimaTorzok") {
 						t.Fatalf("subtitle recovery did not preserve the prefix and restore speech: replays=%d\n%s", replays.Load(), result.Text)
 					}

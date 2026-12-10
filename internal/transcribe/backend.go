@@ -194,8 +194,9 @@ type Diagnostics struct {
 	LocalizedSpeechVerificationClips  int                     `json:"localized_speech_verification_clips,omitempty"`
 	SpeechWindowRecoveryClips         int                     `json:"speech_window_recovery_clips,omitempty"`
 
-	ReportEdgeTrim              *ReportEdgeTrimDiagnostics `json:"report_edge_trim,omitempty"`
-	SubtitleTailRecoveryApplied bool                       `json:"subtitle_tail_recovery_applied,omitempty"`
+	ReportEdgeTrim                    *ReportEdgeTrimDiagnostics `json:"report_edge_trim,omitempty"`
+	SubtitleTailRecoveryApplied       bool                       `json:"subtitle_tail_recovery_applied,omitempty"`
+	LeadingBoilerplateRecoveryApplied bool                       `json:"leading_boilerplate_recovery_applied,omitempty"`
 }
 
 // ReportEdgeTrimDiagnostics distinguishes a verified decision to keep the
