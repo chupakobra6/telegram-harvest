@@ -378,7 +378,7 @@ head -c 960044 /dev/zero > "$last"
 		baseURL: "http://" + listener.Addr().String(),
 		client:  &http.Client{},
 	}
-	text, diagnostics, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0)
+	text, diagnostics, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0, 240, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,17 +404,17 @@ head -c 960044 /dev/zero > "$last"
 
 	runner.opts.Language = "ru"
 	runner.opts.productionProfile = true
-	text, fixedDiagnostics, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0)
+	text, fixedDiagnostics, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0, 240, nil)
 	if err != nil || text == "" || requests.Load() != 3 || fixedDiagnostics.DecodingLanguage != "ru" ||
 		fixedDiagnostics.DetectedLanguage != "" || fixedDiagnostics.LanguageDetectionSeconds != 0 || !fixedDiagnostics.InitialPromptApplied {
 		t.Fatalf("fixed Russian decode: requests=%d diagnostics=%+v err=%v", requests.Load(), fixedDiagnostics, err)
 	}
 
-	if _, _, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0); err == nil ||
+	if _, _, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0, 240, nil); err == nil ||
 		!strings.Contains(err.Error(), "did not confirm transcription in the requested language") {
 		t.Fatalf("decode in wrong language was not rejected: %v", err)
 	}
-	if _, _, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0); err == nil ||
+	if _, _, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0, 240, nil); err == nil ||
 		!strings.Contains(err.Error(), "did not confirm transcription in the requested language") {
 		t.Fatalf("translation was not rejected: %v", err)
 	}
@@ -548,7 +548,7 @@ head -c "$bytes" /dev/zero > "$last"
 			}))
 			defer server.Close()
 			runner := &WhisperServerRunner{opts: Options{FFmpegCommand: ffmpeg, WhisperSpeechGate: WhisperSpeechGateOptions{Command: vad}, WhisperAdaptive: ProductionWhisperAdaptive()}, baseURL: server.URL, client: server.Client()}
-			text, diagnostics, err := runner.inferLongFormLocked(t.Context(), wavPath, 795.359, false, nil, 0)
+			text, diagnostics, err := runner.inferLongFormLocked(t.Context(), wavPath, 795.359, false, nil, 0, 801, nil)
 			if scenario == "recovered" {
 				if err != nil || text != "Основная часть.\nВыберем время.\nХорошо.\nДо свидания.\nРад знакомству.\nВзаимно, взаимно." {
 					t.Fatalf("recovered transcript: %q, %v", text, err)
@@ -640,7 +640,7 @@ head -c "$bytes" /dev/zero > "$last"
 	}))
 	defer server.Close()
 	runner := &WhisperServerRunner{opts: Options{FFmpegCommand: ffmpeg, WhisperAdaptive: ProductionWhisperAdaptive()}, baseURL: server.URL, client: server.Client()}
-	text, diag, err := runner.inferLongFormLocked(t.Context(), wavPath, 66, false, nil, 0)
+	text, diag, err := runner.inferLongFormLocked(t.Context(), wavPath, 66, false, nil, 0, 70, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

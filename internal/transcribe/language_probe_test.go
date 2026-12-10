@@ -103,7 +103,7 @@ head -c 960044 /dev/zero > "$last"
 			opts := ProductionOptions("", "", "", ffmpeg, nil)
 			opts.DistributedLanguageProbe = true
 			runner := &WhisperServerRunner{opts: opts, baseURL: server.URL, client: server.Client()}
-			_, diagnostics, err := runner.inferLongFormLocked(t.Context(), wav, 235, false, []vadSpeechSegment{{4, 5}, {48, 78}, {110, 150}, {200, 235}}, 0)
+			_, diagnostics, err := runner.inferLongFormLocked(t.Context(), wav, 235, false, []vadSpeechSegment{{4, 5}, {48, 78}, {110, 150}, {200, 235}}, 0, 240, nil)
 			if probeCount.Load() != 3 {
 				t.Fatalf("probes = %d, want 3; error = %v", probeCount.Load(), err)
 			}

@@ -121,8 +121,22 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 	defer cleanup()
 	sourceWAVBytes := fileSize(wavPath)
 	sourceDuration := wavPCM16MonoDuration(sourceWAVBytes)
+	var reportPCM reportWAVPCM
+	var reportSource *reportAudioSource
+	if r.opts.ReportFullSpeechCoverage {
+		reportPCM, err = readReportWAVPCM(wavPath)
+		if err != nil {
+			return Result{}, fmt.Errorf("inspect report WAV: %w", err)
+		}
+		if reportPCM.samples > 0 {
+			sourceDuration = reportPCM.seconds()
+		}
+		reportSource = &reportAudioSource{path: wavPath, duration: sourceDuration}
+	}
 	wavBytes := sourceWAVBytes
+	wavDuration := sourceDuration
 	diagnostics := &Diagnostics{SourceAudioDurationSeconds: sourceDuration}
+	var reportEdgeTrim *ReportEdgeTrimDiagnostics
 	var speechGateDuration time.Duration
 	var longFormPreparationDuration time.Duration
 	var leadingSpeechOffset float64
@@ -133,7 +147,7 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 	strategy := whisperShortFormStrategy
 	routeReason := adaptiveRoutePolicyDisabled
 	if r.opts.WhisperAdaptive.Enabled {
-		prepared, preparationErr := prepareAdaptiveWAV(ctx, r.opts, wavPath, filepath.Dir(outputPath), sourceDuration)
+		prepared, preparationErr := prepareAdaptiveWAV(ctx, r.opts, wavPath, filepath.Dir(outputPath), sourceDuration, reportPCM)
 		if preparationErr != nil {
 			return Result{}, preparationErr
 		}
@@ -149,6 +163,11 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 		sourceSpeech = prepared.sourceSpeech
 		wavPath = prepared.path
 		wavBytes = fileSize(wavPath)
+		wavDuration = wavPCM16MonoDuration(wavBytes)
+		reportEdgeTrim = prepared.reportEdgeTrim
+		if reportEdgeTrim != nil {
+			wavDuration = prepared.duration
+		}
 		gatePassed := speechDetected
 		diagnostics.SpeechGatePassed = &gatePassed
 	} else if r.opts.WhisperSpeechGate.Enabled {
@@ -207,7 +226,7 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 	var text string
 	var inferenceDiagnostics *Diagnostics
 	if strategy == whisperLongFormStrategy {
-		text, inferenceDiagnostics, err = r.inferLongFormLocked(ctx, wavPath, lastDetectedSpeechEnd, false, sourceSpeech, leadingSpeechOffset)
+		text, inferenceDiagnostics, err = r.inferLongFormLocked(ctx, wavPath, lastDetectedSpeechEnd, false, sourceSpeech, leadingSpeechOffset, wavDuration, reportSource)
 	} else {
 		var recovered bool
 		text, inferenceDiagnostics, recovered, err = r.inferShortWithLoopRecoveryLocked(ctx, wavPath, firstDetectedSpeechStart, lastDetectedSpeechEnd)
@@ -222,6 +241,7 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 		return Result{}, err
 	}
 	mergeDiagnostics(diagnostics, inferenceDiagnostics)
+	diagnostics.ReportEdgeTrim = reportEdgeTrim
 	languageDetectionDuration := time.Duration(diagnostics.LanguageDetectionSeconds * float64(time.Second))
 	asrDuration := speechGateDuration + longFormPreparationDuration + inferenceDuration
 	text = strings.TrimSpace(text)
@@ -264,7 +284,7 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 		TotalDuration:               time.Since(start),
 		InputBytes:                  fileSize(inputPath),
 		WAVBytes:                    wavBytes,
-		WAVDurationSeconds:          wavPCM16MonoDuration(wavBytes),
+		WAVDurationSeconds:          wavDuration,
 		TranscriptBytes:             int64(len([]byte(text))),
 		Diagnostics:                 diagnostics,
 		SpeechDetected:              true,
@@ -283,7 +303,8 @@ func (r *WhisperServerRunner) inferShortWithLoopRecoveryLocked(ctx context.Conte
 	if lastSpeechEnd <= 0 || firstSpeechStart < 0 || firstSpeechStart >= lastSpeechEnd {
 		return "", nil, false, fmt.Errorf("whisper.cpp short-form returned an extreme repetition loop; speech bounds unavailable for recovery")
 	}
-	text, diagnostics, err = r.inferLongFormLocked(ctx, wavPath, lastSpeechEnd, true, nil, 0)
+	duration := wavPCM16MonoDuration(fileSize(wavPath))
+	text, diagnostics, err = r.inferLongFormLocked(ctx, wavPath, lastSpeechEnd, true, nil, 0, duration, nil)
 	if err != nil {
 		return "", nil, false, fmt.Errorf("whisper.cpp short-form repetition recovery failed: %w", err)
 	}
@@ -299,8 +320,7 @@ func observeASRStage(opts Options, duration time.Duration) {
 	}
 }
 
-func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath string, lastDetectedSpeechEnd float64, strictRecovery bool, sourceSpeech []vadSpeechSegment, leadingOffset float64) (string, *Diagnostics, error) {
-	duration := wavPCM16MonoDuration(fileSize(wavPath))
+func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath string, lastDetectedSpeechEnd float64, strictRecovery bool, sourceSpeech []vadSpeechSegment, leadingOffset, duration float64, reportSource *reportAudioSource) (string, *Diagnostics, error) {
 	if duration <= 0 {
 		return "", nil, fmt.Errorf("adaptive long-form inference received empty audio")
 	}
@@ -310,11 +330,26 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	var detectedLanguage string
 	var languageProbeVotes []string
 	var languageDetectionDuration time.Duration
+	probeWAV, probeOffset, probeDuration := wavPath, leadingOffset, duration
+	probeReadOffset := 0.0
+	languageRoutingDuration := duration + leadingOffset
+	if reportSource != nil {
+		// Preserving sample content for the main decode must not shrink
+		// the space for language probes. Keep the same probe geometry as
+		// the original VAD-based leading trim, reading from the full WAV.
+		probeOffset = math.Max(0, sourceSpeech[0].start-float64(settings.LeadInMS)/1000)
+		if probeOffset < 0.001 {
+			probeOffset = 0
+		}
+		probeWAV, probeDuration = reportSource.path, reportSource.duration-probeOffset
+		probeReadOffset = probeOffset
+		languageRoutingDuration = reportSource.duration
+	}
 	switch {
-	case r.opts.usesDistributedLanguageProbe(duration + leadingOffset):
+	case r.opts.usesDistributedLanguageProbe(languageRoutingDuration):
 		detectionStart := time.Now()
 		var err error
-		detectedLanguage, languageProbeVotes, err = r.detectDistributedLanguageLocked(ctx, wavPath, sourceSpeech, leadingOffset, duration, settings.LanguageProbeSeconds)
+		detectedLanguage, languageProbeVotes, err = r.detectDistributedLanguageLocked(ctx, probeWAV, sourceSpeech, probeOffset, probeDuration, probeReadOffset, settings.LanguageProbeSeconds)
 		if err != nil {
 			return "", nil, err
 		}
@@ -325,7 +360,12 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	case language == "auto" || strings.TrimSpace(r.opts.Language) == "":
 		detectionStart := time.Now()
 		var err error
-		detectedLanguage, err = r.detectInitialLanguageLocked(ctx, wavPath, settings.LanguageProbeSeconds)
+		if probeReadOffset > 0 {
+			window := vadSpeechSegment{probeReadOffset, probeReadOffset + math.Min(float64(settings.LanguageProbeSeconds), probeDuration)}
+			detectedLanguage, err = r.detectLanguageWindowLocked(ctx, probeWAV, window)
+		} else {
+			detectedLanguage, err = r.detectInitialLanguageLocked(ctx, probeWAV, settings.LanguageProbeSeconds)
+		}
 		if err != nil {
 			return "", nil, err
 		}
@@ -347,13 +387,32 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	var reportReplay *speechReportReplay
 	windowClips := 0
 	if r.opts.ReportFullSpeechCoverage && (err == nil || coverageGap > settings.TrailingCoverageToleranceSeconds) {
-		loop, found, loopErr := reportNativeLoopSpan(decoded, leadingOffset, duration, settings)
+		first, tail, subtitleTail := reportSubtitleTailRun(decoded, sourceSpeech, leadingOffset, duration)
+		loop, loopFound, loopErr := reportNativeLoopSpan(decoded, leadingOffset, duration, settings)
 		if loopErr != nil {
 			return "", nil, loopErr
 		}
-		if found {
+		if subtitleTail && loopFound && loop.start >= tail.start {
+			// A stronger cycle in the credits can hide a separate earlier
+			// cycle. Do not retain a pathological native prefix.
+			prefix := decoded
+			prefix.Segments = decoded.Segments[:first]
+			prefix.Text = joinReportSegmentText(prefix.Segments)
+			if earlier, found, err := reportNativeLoopSpan(prefix, leadingOffset, duration, settings); err != nil {
+				return "", nil, err
+			} else if found {
+				loop = earlier
+			}
+		}
+		if subtitleTail && (!loopFound || loop.start >= tail.start) {
+			if !timedResponseTextMatches(decoded) {
+				return "", nil, fmt.Errorf("unconfirmed transcript does not match timestamped segments")
+			}
+			reportReplay = &speechReportReplay{span: tail, subtitleTail: true}
+			decoded, windowClips, err = r.retryReportSpeechWindowsLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, duration, settings, reportReplay, decoded.Segments[:first])
+		} else if loopFound {
 			reportReplay = &speechReportReplay{span: loop}
-			decoded, windowClips, err = r.retryReportSpeechWindowsLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, duration, settings, reportReplay)
+			decoded, windowClips, err = r.retryReportSpeechWindowsLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, duration, settings, reportReplay, nil)
 		} else if first, tail, found := reportUnsupportedTailRun(decoded, sourceSpeech, leadingOffset, duration, lastDetectedSpeechEnd, settings); found {
 			reportReplay = &speechReportReplay{span: vadSpeechSegment{leadingOffset + tail.start, leadingOffset + tail.end}, localizedTail: true}
 			decoded, err = r.retryReportTailRunLocked(ctx, wavPath, decodeRequest.Language, decoded, first, tail, settings)
@@ -415,6 +474,7 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	diagnostics.LanguageDetectionSeconds = languageDetectionDuration.Seconds()
 	diagnostics.InitialPromptApplied = decodeRequest.InitialPrompt != ""
 	diagnostics.SpeechWindowRecoveryClips = windowClips
+	diagnostics.SubtitleTailRecoveryApplied = reportReplay != nil && reportReplay.subtitleTail
 	terminal := strings.TrimSpace(decoded.Segments[len(decoded.Segments)-1].Text)
 	if strictRecovery {
 		raw := strings.TrimSpace(decoded.Text)
@@ -723,6 +783,7 @@ type longFormAudioPreparation struct {
 
 type adaptiveAudioPreparation struct {
 	path                        string
+	duration                    float64
 	speechDetected              bool
 	strategy                    string
 	routeReason                 string
@@ -732,6 +793,7 @@ type adaptiveAudioPreparation struct {
 	sourceSpeech                []vadSpeechSegment
 	speechGateDuration          time.Duration
 	longFormPreparationDuration time.Duration
+	reportEdgeTrim              *ReportEdgeTrimDiagnostics
 	cleanup                     func()
 }
 
@@ -745,13 +807,14 @@ var (
 	vadSpeechSegmentPattern = regexp.MustCompile(`(?m)^Speech segment \d+: start = ([0-9]+(?:\.[0-9]+)?), end = ([0-9]+(?:\.[0-9]+)?)\r?$`)
 )
 
-func prepareAdaptiveWAV(ctx context.Context, opts Options, wavPath, tempDir string, duration float64) (adaptiveAudioPreparation, error) {
+func prepareAdaptiveWAV(ctx context.Context, opts Options, wavPath, tempDir string, duration float64, reportPCM reportWAVPCM) (adaptiveAudioPreparation, error) {
 	if duration <= 0 {
 		return adaptiveAudioPreparation{}, fmt.Errorf("adaptive ASR preparation received empty audio")
 	}
 	settings := opts.WhisperAdaptive.normalized()
 	base := adaptiveAudioPreparation{
 		path:        wavPath,
+		duration:    duration,
 		strategy:    whisperShortFormStrategy,
 		routeReason: adaptiveRouteShortMedia,
 		cleanup:     func() {},
@@ -807,6 +870,11 @@ func prepareAdaptiveWAV(ctx context.Context, opts Options, wavPath, tempDir stri
 		return base, nil
 	}
 	started := time.Now()
+	if opts.ReportFullSpeechCoverage {
+		prepared, err := prepareReportWAV(ctx, opts, wavPath, tempDir, reportPCM, base)
+		prepared.longFormPreparationDuration = time.Since(started)
+		return prepared, err
+	}
 	prepared, err := prepareLongFormFromBounds(ctx, opts, wavPath, tempDir, duration, firstSpeech, lastSpeech)
 	base.longFormPreparationDuration = time.Since(started)
 	if err != nil {

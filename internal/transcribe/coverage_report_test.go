@@ -33,12 +33,13 @@ func TestReportFullSpeechCoverageFromSingleNativeDecode(t *testing.T) {
 	}
 	twoPhraseRun = append(twoPhraseRun, right, tail)
 	for _, row := range []struct {
-		name        string
-		segments    []whisperSegment
-		wantNote    string
-		wantError   string
-		wantCovered bool
-		wantTail    bool
+		name             string
+		segments         []whisperSegment
+		wantNote         string
+		wantError        string
+		wantCovered      bool
+		wantTail         bool
+		wantSubtitleTail bool
 	}{
 		{name: "verified receipt is unchanged", segments: []whisperSegment{first, left, right, tail}, wantCovered: true},
 		{name: "failed tail recovery keeps usable native draft", segments: []whisperSegment{first, left, right}, wantNote: "[00:00:16.000–00:00:17.000] Обнаружена речь"},
@@ -46,6 +47,11 @@ func TestReportFullSpeechCoverageFromSingleNativeDecode(t *testing.T) {
 		{name: "one short native reply cannot claim the full timeline", segments: []whisperSegment{coverageFixtureSegment(.2, 17, "Алло.")}, wantError: "no usable text supported"},
 		{name: "short call with one brief reply is accepted", segments: []whisperSegment{first}, wantCovered: true},
 		{name: "unsupported repetition retries only the tail", segments: twoPhraseRun, wantTail: true, wantNote: "[00:00:05.300–00:00:18.000] В первичном ответе были неподтверждённые повторы."},
+		{name: "terminal credits cannot claim the duration of real speech",
+			segments: []whisperSegment{first, left,
+				coverageFixtureSegment(9, 15, "Добавил субтитры DimaTorzok"),
+				coverageFixtureSegment(15, 20, "Добавил субтитры DimaTorzok")},
+			wantSubtitleTail: true, wantNote: "[00:00:09.000–00:00:20.000] В конце первичного ответа повторялись шаблонные титры."},
 		{name: "the same phrases supported by audio remain intact", segments: twoPhraseRun, wantCovered: true},
 		{name: "long native pause with inconsistent replay", segments: []whisperSegment{first, middle, tail}, wantNote: "[00:00:02.000–00:00:15.000] Текст или его границы не удалось подтвердить"},
 		{name: "unsupported ordinary text stays visible", segments: []whisperSegment{first, left, coverageFixtureSegment(6, 8, "Сомнительная фраза."), right, tail}, wantNote: "[00:00:06.000–00:00:08.000] По этим меткам речь не подтверждена"},
@@ -131,6 +137,17 @@ esac
 				}
 				replays.Add(1)
 				if strings.HasPrefix(header.Filename, ".asr-report-window-") {
+					if row.wantSubtitleTail {
+						if duration != 7.86 || req.FormValue("prompt") != "" {
+							t.Errorf("unexpected subtitle tail retry: duration=%.3fs form=%v", duration, req.MultipartForm.Value)
+						}
+						segments := []whisperSegment{
+							coverageFixtureSegment(.25, 4.61, right.Text),
+							coverageFixtureSegment(6.61, 7.61, tail.Text),
+						}
+						_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Text: right.Text + "\n" + tail.Text, Segments: segments})
+						return
+					}
 					if !row.wantTail || duration != 12.7 || req.FormValue("prompt") != "" {
 						t.Errorf("unexpected localized retry: duration=%.3fs form=%v", duration, req.MultipartForm.Value)
 					}
@@ -167,6 +184,7 @@ esac
 			}
 			if err != nil || !result.SpeechDetected || result.Diagnostics == nil ||
 				result.Diagnostics.FullSpeechCoverageValidated != row.wantCovered ||
+				result.Diagnostics.SubtitleTailRecoveryApplied != row.wantSubtitleTail ||
 				result.Diagnostics.SpeechCoverageUnconfirmed == row.wantCovered ||
 				result.Diagnostics.SourceAudioDurationSeconds != 20 {
 				t.Fatalf("report = %+v, %v", result, err)
@@ -184,6 +202,13 @@ esac
 					if replays.Load() != 1 || result.Diagnostics.SpeechWindowRecoveryClips != 1 ||
 						strings.Contains(result.Text, "Давай, давай") || strings.Contains(result.Text, "Всё, спасибо.") {
 						t.Fatalf("localized retry did not replace only the unconfirmed tail: replays=%d\n%s", replays.Load(), result.Text)
+					}
+				}
+				if row.wantSubtitleTail {
+					wantLines = []string{first.Text, left.Text, right.Text, tail.Text}
+					if replays.Load() != 1 || result.Diagnostics.SpeechWindowRecoveryClips != 1 ||
+						strings.Contains(result.Text, "DimaTorzok") {
+						t.Fatalf("subtitle recovery did not preserve the prefix and restore speech: replays=%d\n%s", replays.Load(), result.Text)
 					}
 				}
 				for _, line := range wantLines {

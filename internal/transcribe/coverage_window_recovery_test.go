@@ -32,6 +32,7 @@ func TestReportFullSpeechCoverageRecoversAPathologicalNativeLoop(t *testing.T) {
 		fixed       bool
 	}{
 		{name: "independent equal phrases are not one loop", attempts: 6, wantLines: 6},
+		{name: "terminal credits do not hide an earlier pathological loop", attempts: 7, wantLines: 7},
 		{name: "one unrecovered window is annotated", attempts: 6, wantLines: 5, wantMissing: true},
 		{name: "one looping window recovered", attempts: 8, wantLines: 7},
 		{name: "both halves loop", attempts: 8, wantLines: 5, wantMissing: true},
@@ -59,15 +60,22 @@ done
 head -c "$(awk -v d="$duration" 'BEGIN { printf "%d", int(d*32000+0.5)+44 }')" /dev/zero > "$1"
 `)
 			gate := filepath.Join(dir, "whisper-vad-speech-segments")
-			writeCoverageFixtureCommand(t, gate, `
-printf '%s\n' 'Detected 6 speech segments:' \
-	'Speech segment 0: start = 100, end = 300' \
-	'Speech segment 1: start = 1100, end = 1300' \
-	'Speech segment 2: start = 2100, end = 2300' \
-	'Speech segment 3: start = 3100, end = 3300' \
-	'Speech segment 4: start = 4100, end = 4300' \
-	'Speech segment 5: start = 5100, end = 5300'
-`)
+			gateOutput := `Detected 6 speech segments:
+Speech segment 0: start = 100, end = 300
+Speech segment 1: start = 1100, end = 1300
+Speech segment 2: start = 2100, end = 2300
+Speech segment 3: start = 3100, end = 3300
+Speech segment 4: start = 4100, end = 4300
+Speech segment 5: start = 5100, end = 5300`
+			nativeText, nativeSegments := native, segments
+			if row.name == "terminal credits do not hide an earlier pathological loop" {
+				gateOutput = strings.Replace(gateOutput, "Detected 6", "Detected 7", 1) + "\nSpeech segment 6: start = 5700, end = 5900"
+				const credit = "Добавил субтитры DimaTorzok"
+				nativeText += "\n" + credit + "\n" + credit
+				nativeSegments = append(append([]whisperSegment(nil), segments...),
+					coverageFixtureSegment(54, 56, credit), coverageFixtureSegment(56, 60, credit))
+			}
+			writeCoverageFixtureCommand(t, gate, "printf '%s\\n' '"+gateOutput+"'\n")
 			var fullDecodes, replays atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if err := req.ParseMultipartForm(1 << 20); err != nil {
@@ -84,7 +92,7 @@ printf '%s\n' 'Detected 6 speech segments:' \
 				duration := wavPCM16MonoDuration(file.Size)
 				if !strings.HasPrefix(file.Filename, ".asr-report-window-") {
 					fullDecodes.Add(1)
-					_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Text: native, Segments: segments, Task: "transcribe", Language: "russian"})
+					_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Text: nativeText, Segments: nativeSegments, Task: "transcribe", Language: "russian"})
 					return
 				}
 				index := replays.Add(1)
@@ -172,7 +180,8 @@ printf '%s\n' 'Detected 6 speech segments:' \
 				return
 			}
 			if err != nil || result.Diagnostics == nil || !result.Diagnostics.SpeechCoverageUnconfirmed ||
-				result.Diagnostics.FullSpeechCoverageValidated || result.Diagnostics.SpeechWindowRecoveryClips != int(row.attempts) {
+				result.Diagnostics.FullSpeechCoverageValidated || result.Diagnostics.SubtitleTailRecoveryApplied ||
+				result.Diagnostics.SpeechWindowRecoveryClips != int(row.attempts) {
 				t.Fatalf("window recovery = %+v, %v", result, err)
 			}
 			if strings.Contains(result.Text, loop) || strings.Count(result.Text, good) != row.wantLines ||
@@ -186,6 +195,28 @@ printf '%s\n' 'Detected 6 speech segments:' \
 				t.Fatalf("language fallback replaced neither the source words nor the boilerplate:\n%s", result.Text)
 			}
 		})
+	}
+}
+
+func TestReportSubtitleTailRunIsBoundedAndNeedsDetectedSpeech(t *testing.T) {
+	const credit = "Добавил субтитры DimaTorzok"
+	segments := []whisperSegment{
+		coverageFixtureSegment(10, 30, "Предшествующий текст."),
+		coverageFixtureSegment(30, 60, credit),
+		coverageFixtureSegment(60, 100, credit),
+		coverageFixtureSegment(100, 200, credit),
+	}
+	decoded := whisperResponse{Duration: 200, Segments: segments}
+	first, span, found := reportSubtitleTailRun(decoded, []vadSpeechSegment{{111, 130}}, 12.5, 200)
+	if !found || first != 2 || span != (vadSpeechSegment{72.5, 212.5}) {
+		t.Fatalf("subtitle recovery did not retain complete segments in source time: first=%d span=%+v found=%t", first, span, found)
+	}
+	if _, _, found := reportSubtitleTailRun(decoded, []vadSpeechSegment{{13, 30}}, 12.5, 200); found {
+		t.Fatal("credits outside detected speech must not trigger tail recovery")
+	}
+	decoded.Segments = []whisperSegment{segments[0], segments[3]}
+	if _, _, found := reportSubtitleTailRun(decoded, []vadSpeechSegment{{111, 130}}, 12.5, 200); found {
+		t.Fatal("a single credit is not a repeated terminal run")
 	}
 }
 

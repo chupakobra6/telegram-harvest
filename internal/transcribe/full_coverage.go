@@ -32,7 +32,7 @@ const (
 
 // Exact boilerplate observed from Whisper. The normalizer removes punctuation
 // and casing distinctions, not any words or names.
-const subtitleCredit = `(?:редактор субтитров а семкин|корректор а (?:егорова|кулакова)|субтитры (?:сделал|создавал) dimatorzok)`
+const subtitleCredit = `(?:редактор субтитров а семкин|корректор а (?:егорова|кулакова)|(?:субтитры (?:сделал|создавал)|добавил субтитры) dimatorzok)`
 
 var (
 	containsSubtitleCredit = regexp.MustCompile(`(?:^| )` + subtitleCredit + `(?: |$)`)

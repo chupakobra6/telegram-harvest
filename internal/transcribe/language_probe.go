@@ -56,7 +56,7 @@ func distributedLanguageWindows(sourceSpeech []vadSpeechSegment, leadingOffset, 
 	return windows
 }
 
-func (r *WhisperServerRunner) detectDistributedLanguageLocked(ctx context.Context, wavPath string, sourceSpeech []vadSpeechSegment, leadingOffset, duration float64, probeSeconds int) (string, []string, error) {
+func (r *WhisperServerRunner) detectDistributedLanguageLocked(ctx context.Context, wavPath string, sourceSpeech []vadSpeechSegment, leadingOffset, duration, readOffset float64, probeSeconds int) (string, []string, error) {
 	windows := distributedLanguageWindows(sourceSpeech, leadingOffset, duration, float64(probeSeconds))
 	if len(windows) < 2 {
 		return "", nil, fmt.Errorf("automatic language detection needs two separate windows with enough detected speech; specify --language ru or --language en")
@@ -65,6 +65,8 @@ func (r *WhisperServerRunner) detectDistributedLanguageLocked(ctx context.Contex
 	counts := make(map[string]int, len(windows))
 	var agreedLanguage string
 	for _, window := range windows {
+		window.start += readOffset
+		window.end += readOffset
 		language, err := r.detectLanguageWindowLocked(ctx, wavPath, window)
 		if err != nil {
 			return "", nil, err

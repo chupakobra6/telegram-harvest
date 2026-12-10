@@ -193,6 +193,17 @@ type Diagnostics struct {
 	RemovedUnsupportedHallucinations  []string                `json:"removed_unsupported_hallucinations,omitempty"`
 	LocalizedSpeechVerificationClips  int                     `json:"localized_speech_verification_clips,omitempty"`
 	SpeechWindowRecoveryClips         int                     `json:"speech_window_recovery_clips,omitempty"`
+
+	ReportEdgeTrim              *ReportEdgeTrimDiagnostics `json:"report_edge_trim,omitempty"`
+	SubtitleTailRecoveryApplied bool                       `json:"subtitle_tail_recovery_applied,omitempty"`
+}
+
+// ReportEdgeTrimDiagnostics distinguishes a verified decision to keep the
+// entire WAV from an unavailable PCM proof. Non-report modes omit this object.
+type ReportEdgeTrimDiagnostics struct {
+	PCMVerified     bool    `json:"pcm_verified"`
+	LeadingSeconds  float64 `json:"leading_seconds"`
+	TrailingSeconds float64 `json:"trailing_seconds"`
 }
 
 // TranscriptScriptCounts describes letters in recognized speech, not the

@@ -24,6 +24,7 @@ type coverageReportEvent struct {
 type speechReportReplay struct {
 	span          vadSpeechSegment
 	localizedTail bool
+	subtitleTail  bool
 	provenance    []coverageReportEvent
 }
 
@@ -126,7 +127,9 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 			return speechCoverageReport{}, fmt.Errorf("speech window retry did not ground enough detected speech in the original loop at %.3f..%.3fs (%.3fs covered of %.3fs detected)", replay.span.start, replay.span.end, covered, detected)
 		}
 		note := "Первичное распознавание зациклилось. Текст восстановлен независимыми фрагментами; оставшиеся пропуски отмечены отдельно."
-		if replay.localizedTail {
+		if replay.subtitleTail {
+			note = "В конце первичного ответа повторялись шаблонные титры. Хвост распознан независимыми фрагментами; оставшиеся пропуски отмечены отдельно."
+		} else if replay.localizedTail {
 			note = "В первичном ответе были неподтверждённые повторы. Хвост распознан отдельно; обнаруженная речь без подтверждённого текста отмечена ниже."
 		} else if detected == 0 {
 			note = "Первичное распознавание зациклилось в интервале без обнаруженной речи; этот текст исключён."

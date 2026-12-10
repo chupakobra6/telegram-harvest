@@ -16,6 +16,7 @@ const (
 	reportSpeechWindowSeconds    = 28.0
 	reportSpeechWindowMaxGap     = 3.0
 	reportSpeechWindowPadSeconds = 0.25
+	reportSubtitleTailMaxSeconds = 150.0
 )
 
 // Find an extreme loop in the native transcript, not in an artificial
@@ -49,12 +50,43 @@ func reportNativeLoopSpan(decoded whisperResponse, offset, duration float64, set
 }
 
 func timedResponseTextMatches(decoded whisperResponse) bool {
+	return strings.Join(strings.Fields(joinReportSegmentText(decoded.Segments)), " ") == strings.Join(strings.Fields(decoded.Text), " ")
+}
+
+func joinReportSegmentText(segments []whisperSegment) string {
 	var joined strings.Builder
-	for _, line := range decoded.Segments {
-		joined.WriteString(line.Text)
-		joined.WriteByte(' ')
+	for _, line := range segments {
+		joined.WriteString(strings.TrimSpace(line.Text))
+		joined.WriteByte('\n')
 	}
-	return strings.Join(strings.Fields(joined.String()), " ") == strings.Join(strings.Fields(decoded.Text), " ")
+	return strings.TrimSpace(joined.String())
+}
+
+// A run of standalone subtitle credits can reach the last timestamp without
+// transcribing any of the detected speech, and short credits do not always
+// meet the general token-loop threshold. Never replay a silent credit run.
+func reportSubtitleTailRun(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset, duration float64) (int, vadSpeechSegment, bool) {
+	first := len(decoded.Segments)
+	for first > 0 && wholeSubtitleCredits.MatchString(normalizeWhisperHallucination(decoded.Segments[first-1].Text)) {
+		first--
+	}
+	if len(decoded.Segments)-first < 2 {
+		return 0, vadSpeechSegment{}, false
+	}
+	end := offset + duration
+	for first < len(decoded.Segments) && offset+*decoded.Segments[first].Start < end-reportSubtitleTailMaxSeconds {
+		first++
+	}
+	if len(decoded.Segments)-first < 2 {
+		return 0, vadSpeechSegment{}, false
+	}
+	start := *decoded.Segments[first].Start
+	if first > 0 {
+		start = math.Max(start, *decoded.Segments[first-1].End)
+	}
+	span := vadSpeechSegment{offset + start, end}
+	supported, _ := speechOverlap(span, sourceSpeech)
+	return first, span, supported > 0
 }
 
 // A near-loop can alternate between two short phrases with an occasional
@@ -171,10 +203,18 @@ type decodedReportWindow struct {
 
 type reportWindowDecoder func(vadSpeechSegment, string) (decodedReportWindow, error)
 
-func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context, wavPath, language string, source []vadSpeechSegment, offset, duration float64, settings WhisperAdaptiveDescriptor, replay *speechReportReplay) (whisperResponse, int, error) {
-	windows := planReportSpeechWindows(source, offset, offset+duration)
-	combined := whisperResponse{Duration: duration}
+func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context, wavPath, language string, source []vadSpeechSegment, offset, duration float64, settings WhisperAdaptiveDescriptor, replay *speechReportReplay, prefix []whisperSegment) (whisperResponse, int, error) {
+	start, end := offset, offset+duration
+	if replay.subtitleTail {
+		start, end = replay.span.start, replay.span.end
+	}
+	windows := planReportSpeechWindows(source, start, end)
+	combined := whisperResponse{Duration: duration, Segments: append([]whisperSegment(nil), prefix...)}
 	var transcript strings.Builder
+	if len(prefix) > 0 {
+		transcript.WriteString(joinReportSegmentText(prefix))
+		transcript.WriteByte('\n')
+	}
 	attempts := 0
 	var rescueBudget localCoverageBudget
 	decode := func(window vadSpeechSegment, lang string) (decodedReportWindow, error) {
@@ -206,7 +246,7 @@ func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context
 		}
 	}
 	combined.Text = strings.TrimSpace(transcript.String())
-	if len(combined.Segments) == 0 {
+	if len(combined.Segments) == len(prefix) {
 		return whisperResponse{}, 0, fmt.Errorf("speech window retry did not return usable text")
 	}
 	return combined, attempts, nil
