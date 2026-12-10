@@ -153,42 +153,54 @@ type WhisperAdaptiveDescriptor struct {
 // Diagnostics record backend confidence and routing evidence. Confidence fields
 // remain benchmark signals. Recovery of isolated speech also requires agreement.
 type Diagnostics struct {
-	Segments                          int      `json:"segments"`
-	MeanAverageLogProb                float64  `json:"mean_average_log_probability,omitempty"`
-	MinimumAverageLogProb             float64  `json:"minimum_average_log_probability,omitempty"`
-	MeanNoSpeechProb                  float64  `json:"mean_no_speech_probability,omitempty"`
-	MaximumNoSpeechProb               float64  `json:"maximum_no_speech_probability,omitempty"`
-	SpeechGatePassed                  *bool    `json:"speech_gate_passed,omitempty"`
-	LeadingSpeechOffsetSeconds        float64  `json:"leading_speech_offset_seconds,omitempty"`
-	TimestampedSegments               bool     `json:"timestamped_segments,omitempty"`
-	DecodedAudioDurationSeconds       float64  `json:"decoded_audio_duration_seconds,omitempty"`
-	FirstSegmentStartSeconds          float64  `json:"first_segment_start_seconds,omitempty"`
-	LastSegmentEndSeconds             float64  `json:"last_segment_end_seconds,omitempty"`
-	LastDetectedSpeechEndSeconds      float64  `json:"last_detected_speech_end_seconds,omitempty"`
-	TrailingSpeechCoverageGapSeconds  float64  `json:"trailing_speech_coverage_gap_seconds"`
-	TrailingCoverageToleranceSeconds  float64  `json:"trailing_coverage_tolerance_seconds,omitempty"`
-	CoverageValidated                 bool     `json:"coverage_validated,omitempty"`
-	FullSpeechCoverageValidated       bool     `json:"full_speech_coverage_validated,omitempty"`
-	SpeechCoverageUnconfirmed         bool     `json:"speech_coverage_unconfirmed,omitempty"`
-	TailRecoveryApplied               bool     `json:"tail_recovery_applied,omitempty"`
-	IsolatedTailRecovery              bool     `json:"isolated_tail_recovery,omitempty"`
-	TailRecoveryOffsetSeconds         float64  `json:"tail_recovery_offset_seconds,omitempty"`
-	InitialTrailingCoverageGapSeconds float64  `json:"initial_trailing_coverage_gap_seconds,omitempty"`
-	DetectedLanguage                  string   `json:"detected_language,omitempty"`
-	LanguageDetectionSeconds          float64  `json:"language_detection_seconds,omitempty"`
-	InitialPromptApplied              bool     `json:"initial_prompt_applied"`
-	Strategy                          string   `json:"strategy,omitempty"`
-	RouteReason                       string   `json:"route_reason,omitempty"`
-	SourceAudioDurationSeconds        float64  `json:"source_audio_duration_seconds,omitempty"`
-	RepetitionValidated               bool     `json:"repetition_validated,omitempty"`
-	ExtremeRepetitionDetected         bool     `json:"extreme_repetition_detected,omitempty"`
-	MaximumRepeatedTokenBlock         int      `json:"maximum_repeated_token_block,omitempty"`
-	MaximumTokenBlockRepetitions      int      `json:"maximum_token_block_repetitions,omitempty"`
-	MaximumRepeatedTokenSpan          int      `json:"maximum_repeated_token_span,omitempty"`
-	RemovedTerminalHallucinations     []string `json:"removed_terminal_hallucinations,omitempty"`
-	RemovedUnsupportedHallucinations  []string `json:"removed_unsupported_hallucinations,omitempty"`
-	LocalizedSpeechVerificationClips  int      `json:"localized_speech_verification_clips,omitempty"`
-	SpeechWindowRecoveryClips         int      `json:"speech_window_recovery_clips,omitempty"`
+	Segments                          int                     `json:"segments"`
+	MeanAverageLogProb                float64                 `json:"mean_average_log_probability,omitempty"`
+	MinimumAverageLogProb             float64                 `json:"minimum_average_log_probability,omitempty"`
+	MeanNoSpeechProb                  float64                 `json:"mean_no_speech_probability,omitempty"`
+	MaximumNoSpeechProb               float64                 `json:"maximum_no_speech_probability,omitempty"`
+	SpeechGatePassed                  *bool                   `json:"speech_gate_passed,omitempty"`
+	LeadingSpeechOffsetSeconds        float64                 `json:"leading_speech_offset_seconds,omitempty"`
+	TimestampedSegments               bool                    `json:"timestamped_segments,omitempty"`
+	DecodedAudioDurationSeconds       float64                 `json:"decoded_audio_duration_seconds,omitempty"`
+	FirstSegmentStartSeconds          float64                 `json:"first_segment_start_seconds,omitempty"`
+	LastSegmentEndSeconds             float64                 `json:"last_segment_end_seconds,omitempty"`
+	LastDetectedSpeechEndSeconds      float64                 `json:"last_detected_speech_end_seconds,omitempty"`
+	TrailingSpeechCoverageGapSeconds  float64                 `json:"trailing_speech_coverage_gap_seconds"`
+	TrailingCoverageToleranceSeconds  float64                 `json:"trailing_coverage_tolerance_seconds,omitempty"`
+	CoverageValidated                 bool                    `json:"coverage_validated,omitempty"`
+	FullSpeechCoverageValidated       bool                    `json:"full_speech_coverage_validated,omitempty"`
+	SpeechCoverageUnconfirmed         bool                    `json:"speech_coverage_unconfirmed,omitempty"`
+	TailRecoveryApplied               bool                    `json:"tail_recovery_applied,omitempty"`
+	IsolatedTailRecovery              bool                    `json:"isolated_tail_recovery,omitempty"`
+	TailRecoveryOffsetSeconds         float64                 `json:"tail_recovery_offset_seconds,omitempty"`
+	InitialTrailingCoverageGapSeconds float64                 `json:"initial_trailing_coverage_gap_seconds,omitempty"`
+	DetectedLanguage                  string                  `json:"detected_language,omitempty"`
+	DecodingLanguage                  string                  `json:"decoding_language,omitempty"`
+	LanguageProbeVotes                []string                `json:"language_probe_votes,omitempty"`
+	TranscriptScripts                 *TranscriptScriptCounts `json:"transcript_scripts,omitempty"`
+	GroundedTranscriptScripts         *TranscriptScriptCounts `json:"grounded_transcript_scripts,omitempty"`
+	LanguageDetectionSeconds          float64                 `json:"language_detection_seconds,omitempty"`
+	InitialPromptApplied              bool                    `json:"initial_prompt_applied"`
+	Strategy                          string                  `json:"strategy,omitempty"`
+	RouteReason                       string                  `json:"route_reason,omitempty"`
+	SourceAudioDurationSeconds        float64                 `json:"source_audio_duration_seconds,omitempty"`
+	RepetitionValidated               bool                    `json:"repetition_validated,omitempty"`
+	ExtremeRepetitionDetected         bool                    `json:"extreme_repetition_detected,omitempty"`
+	MaximumRepeatedTokenBlock         int                     `json:"maximum_repeated_token_block,omitempty"`
+	MaximumTokenBlockRepetitions      int                     `json:"maximum_token_block_repetitions,omitempty"`
+	MaximumRepeatedTokenSpan          int                     `json:"maximum_repeated_token_span,omitempty"`
+	RemovedTerminalHallucinations     []string                `json:"removed_terminal_hallucinations,omitempty"`
+	RemovedUnsupportedHallucinations  []string                `json:"removed_unsupported_hallucinations,omitempty"`
+	LocalizedSpeechVerificationClips  int                     `json:"localized_speech_verification_clips,omitempty"`
+	SpeechWindowRecoveryClips         int                     `json:"speech_window_recovery_clips,omitempty"`
+}
+
+// TranscriptScriptCounts describes letters in recognized speech, not the
+// language of the audio or the generated text of a coverage report.
+type TranscriptScriptCounts struct {
+	CyrillicLetters int `json:"cyrillic_letters"`
+	LatinLetters    int `json:"latin_letters"`
+	OtherLetters    int `json:"other_letters"`
 }
 
 // ProductionOptions is the only ASR profile used by product commands. Paths
@@ -245,13 +257,20 @@ func (o Options) Descriptor() Descriptor {
 	}
 	if o.WhisperAdaptive.Enabled {
 		adaptive := o.WhisperAdaptive.normalized()
+		switch {
+		case o.DistributedLanguageProbe && descriptor.Language == "auto":
+			adaptive.LanguagePolicy = distributedLanguageProbePolicy
+		case strings.TrimSpace(o.Language) != "" && descriptor.Language != ProductionLanguage:
+			adaptive.LanguagePolicy = "fixed-spoken-language-russian-punctuation-long-v1"
+			adaptive.LanguageProbeSeconds = 0
+		}
 		descriptor.Adaptive = &adaptive
 	}
 	if o.checksFullSpeechCoverage() {
 		descriptor.FullSpeechCoveragePolicy = fullSpeechCoveragePolicy
 	}
 	if o.ReportFullSpeechCoverage {
-		descriptor.FullSpeechCoveragePolicy += "+annotated-draft-window-recovery-v3"
+		descriptor.FullSpeechCoveragePolicy += "+annotated-draft-window-recovery-v4"
 	}
 	return descriptor
 }

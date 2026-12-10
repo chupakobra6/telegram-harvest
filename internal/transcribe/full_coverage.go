@@ -144,10 +144,10 @@ func speechOverlap(span vadSpeechSegment, evidence []vadSpeechSegment) (coveredD
 // boilerplate wholly outside detected speech can be removed. Unclear timing
 // or mixed content must leave the original available, not drop spoken words.
 func verifyTimedTranscript(decoded whisperResponse, text string, sourceSpeech []vadSpeechSegment, offset, duration float64) (string, []vadSpeechSegment, []string, error) {
-	return verifyTimedTranscriptWithLocalization(decoded, text, sourceSpeech, offset, duration, nil)
+	return verifyTimedTranscriptWithLocalization(decoded, text, sourceSpeech, offset, duration, false, nil)
 }
 
-func verifyTimedTranscriptWithLocalization(decoded whisperResponse, text string, sourceSpeech []vadSpeechSegment, offset, duration float64, localize func(span, available vadSpeechSegment, text string) []vadSpeechSegment) (string, []vadSpeechSegment, []string, error) {
+func verifyTimedTranscriptWithLocalization(decoded whisperResponse, text string, sourceSpeech []vadSpeechSegment, offset, duration float64, checkLexicalDensity bool, localize func(span, available vadSpeechSegment, text string) []vadSpeechSegment) (string, []vadSpeechSegment, []string, error) {
 	remaining := strings.Join(strings.Fields(text), " ")
 	timed := make([]vadSpeechSegment, 0, len(decoded.Segments))
 	kept := make([]string, 0, len(decoded.Segments))
@@ -197,6 +197,9 @@ func verifyTimedTranscriptWithLocalization(decoded whisperResponse, text string,
 		}
 		if supported == 0 {
 			return "", nil, nil, fmt.Errorf("timestamped transcript segment at %.3f..%.3fs has no corresponding detected speech", span.start, span.end)
+		}
+		if checkLexicalDensity && sparseReportSpeech(line, supported) {
+			return "", nil, nil, fmt.Errorf("too little text for detected speech at %.3f..%.3fs", span.start, span.end)
 		}
 		unsupported := span.end - span.start - supported
 		if hasUnsupportedTranscriptPause(span.end-span.start, supported, largestGap) {

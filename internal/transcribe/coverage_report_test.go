@@ -20,18 +20,35 @@ func TestReportFullSpeechCoverageFromSingleNativeDecode(t *testing.T) {
 	middle := coverageFixtureSegment(2, 15, "Первая фраза. Могли быть ошибки. Вторая фраза.")
 	tail := coverageFixtureSegment(16, 17, "Договорились.")
 	left := coverageFixtureSegment(3, 5.25, "Первая фраза.")
-	right := coverageFixtureSegment(9.64, 14, "Вторая фраза.")
+	right := coverageFixtureSegment(9.64, 14, "Вторая разборчивая фраза.")
+	twoPhraseRun := []whisperSegment{first, left}
+	for i := 0; i < 11; i++ {
+		line := "Давай, давай."
+		if i%2 == 1 || i == 8 {
+			line = "Всё, спасибо."
+		} else if i == 0 {
+			line = "Давай, давай, давай."
+		}
+		twoPhraseRun = append(twoPhraseRun, coverageFixtureSegment(float64(530+i*35)/100, float64(565+i*35)/100, line))
+	}
+	twoPhraseRun = append(twoPhraseRun, right, tail)
 	for _, row := range []struct {
 		name        string
 		segments    []whisperSegment
 		wantNote    string
 		wantError   string
 		wantCovered bool
+		wantTail    bool
 	}{
 		{name: "verified receipt is unchanged", segments: []whisperSegment{first, left, right, tail}, wantCovered: true},
-		{name: "failed tail recovery keeps native draft", segments: []whisperSegment{first}, wantNote: "[00:00:16.000–00:00:17.000] Обнаружена речь"},
+		{name: "failed tail recovery keeps usable native draft", segments: []whisperSegment{first, left, right}, wantNote: "[00:00:16.000–00:00:17.000] Обнаружена речь"},
+		{name: "one short native reply cannot cover the recording", segments: []whisperSegment{first}, wantError: "text does not support at least half"},
+		{name: "one short native reply cannot claim the full timeline", segments: []whisperSegment{coverageFixtureSegment(.2, 17, "Алло.")}, wantError: "no usable text supported"},
+		{name: "short call with one brief reply is accepted", segments: []whisperSegment{first}, wantCovered: true},
+		{name: "unsupported repetition retries only the tail", segments: twoPhraseRun, wantTail: true, wantNote: "[00:00:05.300–00:00:18.000] В первичном ответе были неподтверждённые повторы."},
+		{name: "the same phrases supported by audio remain intact", segments: twoPhraseRun, wantCovered: true},
 		{name: "long native pause with inconsistent replay", segments: []whisperSegment{first, middle, tail}, wantNote: "[00:00:02.000–00:00:15.000] Текст или его границы не удалось подтвердить"},
-		{name: "unsupported ordinary text stays visible", segments: []whisperSegment{first, coverageFixtureSegment(6, 8, "Сомнительная фраза."), tail}, wantNote: "[00:00:06.000–00:00:08.000] По этим меткам речь не подтверждена"},
+		{name: "unsupported ordinary text stays visible", segments: []whisperSegment{first, left, coverageFixtureSegment(6, 8, "Сомнительная фраза."), right, tail}, wantNote: "[00:00:06.000–00:00:08.000] По этим меткам речь не подтверждена"},
 		{name: "mixed terminal boilerplate stays visibly uncertain", segments: []whisperSegment{first, left, right, coverageFixtureSegment(16, 17, "Договорились.\nСпасибо за просмотр.")}, wantNote: "[00:00:16.000–00:00:17.000] Текст или его границы не удалось подтвердить"},
 		{name: "corrupt audio never publishes", wantError: "File ended prematurely"},
 		{name: "silence never publishes", wantError: "no speech detected"},
@@ -66,6 +83,12 @@ head -c "$(awk -v d="$duration" 'BEGIN { printf "%d", int(d*32000+0.5)+44 }')" /
 			vad := "Detected 4 speech segments:\nSpeech segment 0: start = 20, end = 100\nSpeech segment 1: start = 300, end = 525\nSpeech segment 2: start = 964, end = 1400\nSpeech segment 3: start = 1600, end = 1700"
 			if row.name == "silence never publishes" {
 				vad = "Detected 0 speech segments:"
+			}
+			if row.name == "short call with one brief reply is accepted" {
+				vad = "Detected 1 speech segments:\nSpeech segment 0: start = 20, end = 100"
+			}
+			if row.name == "the same phrases supported by audio remain intact" {
+				vad = "Detected 5 speech segments:\nSpeech segment 0: start = 20, end = 100\nSpeech segment 1: start = 300, end = 525\nSpeech segment 2: start = 530, end = 915\nSpeech segment 3: start = 964, end = 1400\nSpeech segment 4: start = 1600, end = 1700"
 			}
 			writeCoverageFixtureCommand(t, gate, fmt.Sprintf(`
 for arg do last="$arg"; done
@@ -107,6 +130,17 @@ esac
 					return
 				}
 				replays.Add(1)
+				if strings.HasPrefix(header.Filename, ".asr-report-window-") {
+					if !row.wantTail || duration != 12.7 || req.FormValue("prompt") != "" {
+						t.Errorf("unexpected localized retry: duration=%.3fs form=%v", duration, req.MultipartForm.Value)
+					}
+					segments := []whisperSegment{
+						coverageFixtureSegment(4.34, 8.7, "Независимо восстановленная фраза в разговоре."),
+						coverageFixtureSegment(10.7, 11.7, "Спасибо за помощь, пока."),
+					}
+					_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Text: segments[0].Text + "\n" + segments[1].Text, Segments: segments})
+					return
+				}
 				retry := coverageFixtureSegment(0.25, duration-0.25, "Не совпадающий текст.")
 				if strings.HasPrefix(header.Filename, ".asr-tail-recovery-") {
 					retry = coverageFixtureSegment(0.1, 0.8, "Только начало.")
@@ -144,13 +178,21 @@ esac
 				if !strings.HasPrefix(result.Text, "Расшифровка: покрытие речи не подтверждено.") || !strings.Contains(result.Text, row.wantNote) {
 					t.Fatalf("report is missing uncertainty note %q:\n%s", row.wantNote, result.Text)
 				}
-				for _, line := range lines {
+				wantLines := lines
+				if row.wantTail {
+					wantLines = []string{first.Text, left.Text, "Независимо восстановленная фраза в разговоре.", "Спасибо за помощь, пока."}
+					if replays.Load() != 1 || result.Diagnostics.SpeechWindowRecoveryClips != 1 ||
+						strings.Contains(result.Text, "Давай, давай") || strings.Contains(result.Text, "Всё, спасибо.") {
+						t.Fatalf("localized retry did not replace only the unconfirmed tail: replays=%d\n%s", replays.Load(), result.Text)
+					}
+				}
+				for _, line := range wantLines {
 					if !strings.Contains(result.Text, line) {
 						t.Fatalf("report dropped original line %q", line)
 					}
 				}
 			}
-			if row.name == "failed tail recovery keeps native draft" && (replays.Load() != 1 || result.Diagnostics.CoverageValidated) {
+			if row.name == "failed tail recovery keeps usable native draft" && (replays.Load() != 1 || result.Diagnostics.CoverageValidated) {
 				t.Fatalf("failed tail retry incorrectly marked validated: replays=%d diagnostics=%+v", replays.Load(), result.Diagnostics)
 			}
 			if written, err := os.ReadFile(output); err != nil || string(written) != result.Text {

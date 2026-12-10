@@ -172,7 +172,8 @@ func TestRunSendSavedHasNoRecipientOption(t *testing.T) {
 	}
 }
 
-func TestRunTranscribeFileCheckUsesProductionRuntime(t *testing.T) {
+func createTranscribeFileTestRuntime(t *testing.T) map[string]string {
+	t.Helper()
 	dir := t.TempDir()
 	binDir := filepath.Join(dir, "bin")
 	whisperCommand := filepath.Join(binDir, "whisper-server")
@@ -188,12 +189,16 @@ func TestRunTranscribeFileCheckUsesProductionRuntime(t *testing.T) {
 	gateModelPath := filepath.Join(dir, transcribe.ProductionSpeechGateFile)
 	mustWriteCLIFile(t, modelPath, "model")
 	mustWriteCLIFile(t, gateModelPath, "gate")
-	env := map[string]string{
+	return map[string]string{
 		"TG_HARVEST_DAILY_WHISPER_COMMAND":                whisperCommand,
 		"TG_HARVEST_DAILY_WHISPER_MODEL_PATH":             modelPath,
 		"TG_HARVEST_DAILY_WHISPER_SPEECH_GATE_MODEL_PATH": gateModelPath,
 		"TG_HARVEST_DAILY_FFMPEG_COMMAND":                 ffmpegCommand,
 	}
+}
+
+func TestRunTranscribeFileCheckUsesProductionRuntime(t *testing.T) {
+	env := createTranscribeFileTestRuntime(t)
 	code, stdout, stderr := runCommand(t, []string{"--profile", "main", "transcribe-file", "--check"}, env)
 	if code != 0 {
 		t.Fatalf("code=%d stderr=%s", code, stderr)
@@ -206,14 +211,16 @@ func TestRunTranscribeFileCheckUsesProductionRuntime(t *testing.T) {
 		response.ProfileID != transcribeProfileAdaptiveMedia || response.ValidationStatus != transcribeValidationRuntimeReady {
 		t.Fatalf("unexpected response: %+v", response)
 	}
-	if response.Backend.Backend != transcribe.BackendWhisperCPP || response.Backend.Accelerator != transcribe.AcceleratorMetal {
+	if response.Backend.Backend != transcribe.BackendWhisperCPP || response.Backend.Accelerator != transcribe.AcceleratorMetal ||
+		response.Backend.Language != "auto" {
 		t.Fatalf("unexpected backend: %+v", response.Backend)
 	}
 	if response.Backend.Decode == nil || response.Backend.Decode.BeamSize != 5 {
 		t.Fatalf("production decode profile missing: %+v", response.Backend.Decode)
 	}
 	if response.Backend.SpeechGate == nil || response.Backend.Adaptive == nil ||
-		response.Backend.Adaptive.RoutingPolicy == "" || response.Backend.Adaptive.RussianInitialPrompt == "" {
+		response.Backend.Adaptive.RoutingPolicy == "" || response.Backend.Adaptive.RussianInitialPrompt == "" ||
+		response.Backend.Adaptive.LanguagePolicy != "local-long-speech-quantile-majority-v1" {
 		t.Fatalf("adaptive production policy missing: %+v", response.Backend)
 	}
 	if response.Backend.FullSpeechCoveragePolicy != "" {
@@ -231,15 +238,53 @@ func TestRunTranscribeFileCheckUsesProductionRuntime(t *testing.T) {
 		t.Fatalf("unexpected strict check response: %+v", response)
 	}
 
-	code, stdout, stderr = runCommand(t, []string{"--profile", "main", "transcribe-file", "--check", "--report-full-speech-coverage"}, env)
+	code, stdout, stderr = runCommand(t, []string{"--profile", "main", "transcribe-file", "--check", "--report-full-speech-coverage", "--language", "ru"}, env)
 	if code != 0 {
 		t.Fatalf("report check code=%d stderr=%s", code, stderr)
 	}
 	if err := json.Unmarshal([]byte(stdout), &response); err != nil {
 		t.Fatalf("decode report response: %v\n%s", err, stdout)
 	}
-	if response.ValidationStatus != transcribeValidationRuntimeReady || !strings.Contains(response.Backend.FullSpeechCoveragePolicy, "annotated-draft") {
+	if response.ValidationStatus != transcribeValidationRuntimeReady || !strings.Contains(response.Backend.FullSpeechCoveragePolicy, "annotated-draft") ||
+		response.Backend.Language != "ru" || response.Backend.Adaptive.LanguageProbeSeconds != 0 || response.Diagnostics != nil {
 		t.Fatalf("unexpected report check response: %+v", response)
+	}
+}
+
+func TestRunTranscribeFileRejectsUnsupportedLanguage(t *testing.T) {
+	code, _, stderr := runCommand(t, []string{"--profile", "main", "transcribe-file", "--check", "--language", "unknown"}, nil)
+	if code != 1 || !strings.Contains(stderr, "--language must be auto, ru, or en") {
+		t.Fatalf("code=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestRunTranscribeFileRejectsOutputAliasesOfInput(t *testing.T) {
+	env := createTranscribeFileTestRuntime(t)
+	dir := t.TempDir()
+	input := filepath.Join(dir, "recording.wav")
+	const media = "original recording"
+	mustWriteCLIFile(t, input, media)
+	for _, alias := range []struct {
+		name string
+		link func(string, string) error
+	}{
+		{name: "hardlink", link: os.Link},
+		{name: "symlink", link: os.Symlink},
+	} {
+		t.Run(alias.name, func(t *testing.T) {
+			output := filepath.Join(dir, alias.name)
+			if err := alias.link(input, output); err != nil {
+				t.Fatal(err)
+			}
+			code, _, stderr := runCommand(t, []string{"--profile", "main", "transcribe-file", "--input", input, "--output", output}, env)
+			if code != 1 || !strings.Contains(stderr, "transcript output must differ from media input") {
+				t.Fatalf("code=%d stderr=%s", code, stderr)
+			}
+			content, err := os.ReadFile(input)
+			if err != nil || string(content) != media {
+				t.Fatalf("original recording changed: %q, %v", content, err)
+			}
+		})
 	}
 }
 

@@ -26,6 +26,7 @@ type Options struct {
 	RequireFullSpeechCoverage bool
 	ReportFullSpeechCoverage  bool
 	Language                  string
+	DistributedLanguageProbe  bool
 	Environment               map[string]string
 	FFmpegCommand             string
 	StageTiming               stages.Observer

@@ -258,7 +258,7 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "  daily-catchup [--from YYYY-MM-DD] [--report-dir reports/daily] [--download-media=false] [--transcribe-video phone|all|off]")
 	fmt.Fprintln(out, "  daily-catchup --recap [--from RFC3339] [--to RFC3339] | --recap --confirm-recap ID --delivery-ref CHAT_RESULT")
 	fmt.Fprintln(out, "  daily-download-media --chat <id-or-username> --message-id 123 --index 1 [--out-dir media-manual]")
-	fmt.Fprintln(out, "  transcribe-file --input recording.mp4 --output transcript.txt [--require-full-speech-coverage|--report-full-speech-coverage]  # local ASR; main only")
+	fmt.Fprintln(out, "  transcribe-file --input recording.mp4 --output transcript.txt [--language auto|ru|en] [--require-full-speech-coverage|--report-full-speech-coverage]  # local ASR; main only")
 	fmt.Fprintln(out, "")
 	fmt.Fprintln(out, "Account and discovery:")
 	fmt.Fprintln(out, "  print-config  # show local configuration; no Telegram connection")
@@ -2440,6 +2440,7 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 	fs.SetOutput(out)
 	inputPath := fs.String("input", "", "local audio or video input path")
 	outputPath := fs.String("output", "", "plain UTF-8 transcript output path")
+	language := fs.String("language", transcribe.ProductionLanguage, "spoken language: auto, ru, or en (no translation)")
 	check := fs.Bool("check", false, "validate the configured production ASR runtime and exit")
 	requireFullSpeech := fs.Bool("require-full-speech-coverage", false, "require timestamped transcript coverage of every detected speech interval")
 	reportFullSpeech := fs.Bool("report-full-speech-coverage", false, "check full speech coverage and annotate uncertain parts of a usable transcript")
@@ -2452,6 +2453,11 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 	if *requireFullSpeech && *reportFullSpeech {
 		return fmt.Errorf("--require-full-speech-coverage and --report-full-speech-coverage are mutually exclusive")
 	}
+	switch *language {
+	case "auto", "ru", "en":
+	default:
+		return fmt.Errorf("--language must be auto, ru, or en")
+	}
 	defaults := dailyRuntimeDefaults()
 	opts := transcribe.ProductionOptions(
 		defaults.WhisperCommand,
@@ -2462,6 +2468,8 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 	)
 	opts.RequireFullSpeechCoverage = *requireFullSpeech
 	opts.ReportFullSpeechCoverage = *reportFullSpeech
+	opts.Language = *language
+	opts.DistributedLanguageProbe = *language == "auto"
 	if err := opts.ValidateRuntime(); err != nil {
 		return fmt.Errorf("production ASR runtime: %w", err)
 	}
@@ -2496,28 +2504,35 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return fmt.Errorf("transcribe input must be a non-empty regular file")
 	}
-	transcriptPath := outputAbs
-	if *reportFullSpeech {
-		if err := os.MkdirAll(filepath.Dir(outputAbs), 0o700); err != nil {
-			return fmt.Errorf("prepare transcript dir: %w", err)
-		}
-		transcriptPath, err = createAtomicTextPath(outputAbs)
-		if err != nil {
-			return err
-		}
-		defer os.Remove(transcriptPath)
+	outputInfo, err := os.Stat(outputAbs)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect transcript output: %w", err)
 	}
+	if err == nil && os.SameFile(info, outputInfo) {
+		return fmt.Errorf("transcript output must differ from media input")
+	}
+	if err := os.MkdirAll(filepath.Dir(outputAbs), 0o700); err != nil {
+		return fmt.Errorf("prepare transcript dir: %w", err)
+	}
+	transcriptPath, err := createAtomicTextPath(outputAbs)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(transcriptPath)
 	result, err := transcribe.RunDetailed(ctx, opts, inputAbs, transcriptPath)
 	if err != nil {
 		return err
 	}
 	speechDetected := result.SpeechDetected
+	if speechDetected && strings.TrimSpace(result.Text) == "" {
+		return fmt.Errorf("speech detected but transcription returned no usable text")
+	}
 	validationStatus := transcribeValidationTranscribed
 	if !speechDetected {
 		validationStatus = transcribeValidationNoSpeech
 	}
 	if *requireFullSpeech || *reportFullSpeech {
-		if !speechDetected || strings.TrimSpace(result.Text) == "" || result.Diagnostics == nil ||
+		if !speechDetected || result.Diagnostics == nil ||
 			result.Diagnostics.SourceAudioDurationSeconds <= 0 {
 			return fmt.Errorf("adaptive result did not produce a usable timestamped transcript")
 		}
@@ -2539,13 +2554,11 @@ func runTranscribeFile(ctx context.Context, args []string, out io.Writer) error 
 	if inference < 0 {
 		inference = 0
 	}
-	if *reportFullSpeech {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := publishAtomicOutput(transcriptPath, outputAbs); err != nil {
-			return err
-		}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := publishAtomicOutput(transcriptPath, outputAbs); err != nil {
+		return err
 	}
 	return writeTranscribeFileResponse(out, transcribeFileResponse{
 		ContractVersion:   transcribeFileContractVersion,

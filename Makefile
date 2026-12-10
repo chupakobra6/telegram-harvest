@@ -41,7 +41,7 @@ help:
 	@printf "  make daily-catchup PROFILE=main # generate missing days and one merged handoff file\\n"
 	@printf "  make daily-catchup PROFILE=main RECAP=1 [FROM=RFC3339] [TO=RFC3339] # personal recap sources through request time\\n"
 	@printf "  make daily-download-media PROFILE=main # manual uncapped daily media fetch; CHAT=... MESSAGE_ID=...\\n"
-	@printf "  make transcribe-file PROFILE=main INPUT=... OUTPUT=... [REQUIRE_FULL_SPEECH_COVERAGE=1|REPORT_FULL_SPEECH_COVERAGE=1] # local ASR\\n"
+	@printf "  make transcribe-file PROFILE=main INPUT=... OUTPUT=... [ASR_LANGUAGE=auto|ru|en] [REQUIRE_FULL_SPEECH_COVERAGE=1|REPORT_FULL_SPEECH_COVERAGE=1] # local ASR\\n"
 	@printf "  make chats PROFILE=study # list dialogs; ALL=1 includes ordinary + archived; QUERY='вшэ' filters\\n"
 	@printf "  make topics PROFILE=study # list topics for CHAT=<allowed forum id>\\n"
 	@printf "  make dump PROFILE=study # dump allowed study chat; CHAT=... OUT=...\\n"
@@ -168,7 +168,7 @@ transcribe-file:
 	$(REQUIRE_PROFILE)
 	@test -n "$(strip $(INPUT))" || { printf "INPUT is required\\n"; exit 2; }
 	@test -n "$(strip $(OUTPUT))" || { printf "OUTPUT is required\\n"; exit 2; }
-	$(CLI) $(PROFILE_ARG) transcribe-file --input "$(INPUT)" --output "$(OUTPUT)" $(if $(filter 1,$(REQUIRE_FULL_SPEECH_COVERAGE)),--require-full-speech-coverage,) $(if $(filter 1,$(REPORT_FULL_SPEECH_COVERAGE)),--report-full-speech-coverage,)
+	$(CLI) $(PROFILE_ARG) transcribe-file --input "$(INPUT)" --output "$(OUTPUT)" $(if $(strip $(ASR_LANGUAGE)),--language "$(ASR_LANGUAGE)",) $(if $(filter 1,$(REQUIRE_FULL_SPEECH_COVERAGE)),--require-full-speech-coverage,) $(if $(filter 1,$(REPORT_FULL_SPEECH_COVERAGE)),--report-full-speech-coverage,)
 
 chats:
 	$(REQUIRE_PROFILE)

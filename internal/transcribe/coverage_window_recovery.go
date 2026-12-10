@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -54,6 +55,78 @@ func timedResponseTextMatches(decoded whisperResponse) bool {
 		joined.WriteByte(' ')
 	}
 	return strings.Join(strings.Fields(joined.String()), " ") == strings.Join(strings.Fields(decoded.Text), " ")
+}
+
+// A near-loop can alternate between two short phrases with an occasional
+// extra word, so the exact-cycle detector never sees a sufficiently long
+// cycle. Only use this as a retry signal when the repeated segments lack
+// acoustic support; ordinary repeated speech stays on the native path.
+func reportUnsupportedTailRun(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset, duration, lastDetectedSpeechEnd float64, settings WhisperAdaptiveDescriptor) (int, vadSpeechSegment, bool) {
+	end := math.Min(duration, math.Max(boundedTerminalSegmentEnd(decoded), lastDetectedSpeechEnd+1))
+	startLimit := end - reportSpeechWindowSeconds
+	for first, segment := range decoded.Segments {
+		if *segment.Start < startLimit {
+			continue
+		}
+		counts := make(map[string]int, 2)
+		tokens, repetitions := 0, 0
+		lastEnd := *segment.Start
+		for _, next := range decoded.Segments[first:] {
+			span := vadSpeechSegment{offset + *next.Start, offset + math.Min(*next.End, end)}
+			length := span.end - span.start
+			supported, _ := speechOverlap(span, sourceSpeech)
+			if *next.Start-lastEnd > maxTranscriptSilenceSeconds || reportSpeechSupported(length, supported) {
+				break
+			}
+			normalized := normalizeWhisperHallucination(next.Text)
+			words := countReportLexicalUnits(normalized)
+			if words == 0 || words > settings.RepetitionMinSpanTokens/settings.RepetitionMinRepeats {
+				break
+			}
+			// A repeated interjection can gain or lose an occurrence in
+			// successive copies. This key is never used to change text.
+			phrase := strings.Join(slices.Compact(strings.Fields(normalized)), " ")
+			counts[phrase]++
+			if len(counts) > 2 {
+				break
+			}
+			tokens += words
+			repetitions = max(repetitions, counts[phrase])
+			if repetitions >= settings.RepetitionMinRepeats && tokens >= settings.RepetitionMinSpanTokens {
+				start := *segment.Start
+				if first > 0 {
+					start = math.Max(start, *decoded.Segments[first-1].End)
+				}
+				return first, vadSpeechSegment{start, end}, start < end
+			}
+			lastEnd = *next.End
+		}
+	}
+	return 0, vadSpeechSegment{}, false
+}
+
+func (r *WhisperServerRunner) retryReportTailRunLocked(ctx context.Context, wavPath, language string, decoded whisperResponse, first int, window vadSpeechSegment, settings WhisperAdaptiveDescriptor) (whisperResponse, error) {
+	if !timedResponseTextMatches(decoded) {
+		return whisperResponse{}, fmt.Errorf("unconfirmed transcript does not match timestamped segments")
+	}
+	reply, start, err := r.decodeReportSpeechWindowLocked(ctx, wavPath, language, window, settings)
+	if err != nil {
+		return whisperResponse{}, fmt.Errorf("report repetition tail retry at %.3f..%.3fs: %w", window.start, window.end, err)
+	}
+	decoded.Segments = decoded.Segments[:first]
+	for _, segment := range reply.Segments {
+		lineStart := start + *segment.Start
+		lineEnd := start + math.Min(*segment.End, reply.Duration)
+		segment.Start, segment.End = &lineStart, &lineEnd
+		decoded.Segments = append(decoded.Segments, segment)
+	}
+	var transcript strings.Builder
+	for _, segment := range decoded.Segments {
+		transcript.WriteString(strings.TrimSpace(segment.Text))
+		transcript.WriteByte('\n')
+	}
+	decoded.Text = strings.TrimSpace(transcript.String())
+	return decoded, nil
 }
 
 // A single pass of sorted, disjoint audio ranges: short VAD islands may share

@@ -33,7 +33,7 @@ func TestReportFullSpeechCoverageRecoversAPathologicalNativeLoop(t *testing.T) {
 		{name: "one unrecovered window is annotated", attempts: 6, wantLines: 5, wantMissing: true},
 		{name: "one looping window recovered", attempts: 8, wantLines: 7},
 		{name: "both halves loop", attempts: 8, wantLines: 5, wantMissing: true},
-		{name: "only early useful text", attempts: 6, wantError: "did not ground enough detected speech"},
+		{name: "only early useful text", attempts: 6, wantError: "text does not support at least half"},
 		{name: "replay has no detected speech support", attempts: 6, wantError: "no usable text supported"},
 		{name: "all windows and halves loop", attempts: 18, wantError: "speech window retry did not return usable text"},
 		{name: "replay has malformed mapping", attempts: 1, wantError: "speech window text does not match"},
@@ -171,6 +171,17 @@ func TestReportSpeechWindowsAreShortDisjointAndRetainDetectedSpeech(t *testing.T
 	}
 }
 
+func TestReportExactLoopWithoutDetectedSpeechDoesNotInvalidateSupportedSpeech(t *testing.T) {
+	const phrase = "Заканчиваем разговор на сегодня."
+	decoded := whisperResponse{Duration: 60, Text: phrase, Segments: []whisperSegment{coverageFixtureSegment(1, 3, phrase)}}
+	sourceSpeech := []vadSpeechSegment{{1, 3}}
+	replay := &speechReportReplay{span: vadSpeechSegment{20, 40}}
+	report, err := annotateUnconfirmedSpeech(decoded, sourceSpeech, 0, 60, ProductionWhisperAdaptive().normalized(), replay)
+	if err != nil || !strings.Contains(report.text, phrase) || !strings.Contains(report.text, "в интервале без обнаруженной речи") {
+		t.Fatalf("loop outside detected speech must not invalidate the grounded report: %v\n%s", err, report.text)
+	}
+}
+
 func TestReportSpeechWindowRecoveryDoesNotCountOneWordOverLongSpeech(t *testing.T) {
 	const oneWord = "Согласен."
 	const good = "Подробная расшифровка предложения сообщает достаточно слов и подтверждает всю реплику."
@@ -185,7 +196,7 @@ func TestReportSpeechWindowRecoveryDoesNotCountOneWordOverLongSpeech(t *testing.
 		wantSparse bool
 	}{
 		{"two sparse windows fail", oneWord, "no usable text supported", false},
-		{"normal short window doesn't rescue sparse loop", good, "did not ground enough detected speech", false},
+		{"normal short window doesn't rescue sparse loop", good, "text does not support at least half", false},
 		{"sparse text may be marked with sufficient other support", good, "", true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -204,7 +215,8 @@ func TestReportSpeechWindowRecoveryDoesNotCountOneWordOverLongSpeech(t *testing.
 				decoded.Segments = append(decoded.Segments, coverageFixtureSegment(60, 80, good))
 			}
 			loop := vadSpeechSegment{first.start, end}
-			report, _, err := annotateUnconfirmedSpeech(decoded, intervals, 0, end, settings, &loop)
+			generated, err := annotateUnconfirmedSpeech(decoded, intervals, 0, end, settings, &speechReportReplay{span: loop})
+			report := generated.text
 			if row.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), row.wantErr) || report != "" {
 					t.Fatalf("sparse recovery error = %v, want %q; report = %q", err, row.wantErr, report)

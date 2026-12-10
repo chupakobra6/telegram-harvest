@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -303,14 +304,14 @@ head -c 960044 /dev/zero > "$last"
 	if err := os.WriteFile(ffmpegPath, []byte(ffmpegScript), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	requests := 0
+	var requests atomic.Int32
 	server := http.Server{}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		requests++
+		requestNumber := requests.Add(1)
 		if err := request.ParseMultipartForm(2 << 20); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -340,14 +341,23 @@ head -c 960044 /dev/zero > "$last"
 		}
 		if request.FormValue("language") != "ru" || request.FormValue("prompt") != longFormRussianInitialPrompt ||
 			request.FormValue("carry_initial_prompt") != "false" || request.FormValue("no_timestamps") != "false" ||
-			request.FormValue("token_timestamps") != "false" {
+			request.FormValue("token_timestamps") != "false" || request.FormValue("translate") != "false" {
 			http.Error(w, "timestamp mode", http.StatusBadRequest)
 			return
 		}
 		start0, end0 := 0.05, 119.8
 		start1, end1 := 119.8, 120.2
 		start2, end2 := 120.2, 239.7
+		responseLanguage, responseTask := "russian", "transcribe"
+		switch requestNumber {
+		case 4:
+			responseLanguage = "english"
+		case 5:
+			responseTask = "translate"
+		}
 		_ = json.NewEncoder(w).Encode(whisperResponse{
+			Language: responseLanguage,
+			Task:     responseTask,
 			Text:     " Игорь объясняет Kubernetes прямо через прежнюю границу без разрыва контекста\n" + strings.Repeat("Продолжение следует! ", 29),
 			Duration: 240,
 			Segments: []whisperSegment{
@@ -372,8 +382,8 @@ head -c 960044 /dev/zero > "$last"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if requests != 2 {
-		t.Fatalf("requests = %d, want one language probe and one native long-form request", requests)
+	if requests.Load() != 2 {
+		t.Fatalf("requests = %d, want one language probe and one native long-form request", requests.Load())
 	}
 	if strings.TrimSpace(text) != "Игорь объясняет Kubernetes прямо через прежнюю границу без разрыва контекста\nПродолжение следует!" {
 		t.Fatalf("text = %q", text)
@@ -382,13 +392,31 @@ head -c 960044 /dev/zero > "$last"
 		diagnostics.DecodedAudioDurationSeconds != 240 || diagnostics.FirstSegmentStartSeconds != 0.05 ||
 		diagnostics.LastSegmentEndSeconds != 239.7 || diagnostics.LastDetectedSpeechEndSeconds != 239.5 ||
 		!diagnostics.CoverageValidated || diagnostics.TrailingSpeechCoverageGapSeconds != 0 ||
-		diagnostics.DetectedLanguage != "russian" || diagnostics.LanguageDetectionSeconds <= 0 || !diagnostics.InitialPromptApplied ||
+		diagnostics.DetectedLanguage != "russian" || diagnostics.DecodingLanguage != "ru" ||
+		diagnostics.LanguageDetectionSeconds <= 0 || !diagnostics.InitialPromptApplied ||
 		diagnostics.TrailingCoverageToleranceSeconds != longFormCoverageToleranceSeconds || !diagnostics.RepetitionValidated ||
 		diagnostics.ExtremeRepetitionDetected || len(diagnostics.RemovedTerminalHallucinations) != 1 {
 		t.Fatalf("diagnostics = %#v", diagnostics)
 	}
 	if matches, err := filepath.Glob(filepath.Join(dir, ".asr-language-probe-*.wav")); err != nil || len(matches) != 0 {
 		t.Fatalf("language probe cleanup: matches=%v err=%v", matches, err)
+	}
+
+	runner.opts.Language = "ru"
+	runner.opts.productionProfile = true
+	text, fixedDiagnostics, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0)
+	if err != nil || text == "" || requests.Load() != 3 || fixedDiagnostics.DecodingLanguage != "ru" ||
+		fixedDiagnostics.DetectedLanguage != "" || fixedDiagnostics.LanguageDetectionSeconds != 0 || !fixedDiagnostics.InitialPromptApplied {
+		t.Fatalf("fixed Russian decode: requests=%d diagnostics=%+v err=%v", requests.Load(), fixedDiagnostics, err)
+	}
+
+	if _, _, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0); err == nil ||
+		!strings.Contains(err.Error(), "did not confirm transcription in the requested language") {
+		t.Fatalf("decode in wrong language was not rejected: %v", err)
+	}
+	if _, _, err := runner.inferLongFormLocked(t.Context(), wavPath, 239.5, false, nil, 0); err == nil ||
+		!strings.Contains(err.Error(), "did not confirm transcription in the requested language") {
+		t.Fatalf("translation was not rejected: %v", err)
 	}
 }
 

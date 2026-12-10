@@ -58,6 +58,7 @@ type WhisperServerRunner struct {
 }
 
 type whisperResponse struct {
+	Task                  string           `json:"task,omitempty"`
 	Text                  string           `json:"text"`
 	Error                 string           `json:"error"`
 	Language              string           `json:"language,omitempty"`
@@ -239,6 +240,10 @@ func (r *WhisperServerRunner) RunDetailed(ctx context.Context, inputPath string,
 		!(r.opts.ReportFullSpeechCoverage && diagnostics.SpeechCoverageUnconfirmed) {
 		return Result{}, fmt.Errorf("full speech coverage could not be verified")
 	}
+	if diagnostics.TranscriptScripts == nil {
+		diagnostics.TranscriptScripts = &TranscriptScriptCounts{}
+		diagnostics.TranscriptScripts.addText(text)
+	}
 	if r.opts.checksFullSpeechCoverage() && ctx.Err() != nil {
 		return Result{}, ctx.Err()
 	}
@@ -300,23 +305,35 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 		return "", nil, fmt.Errorf("adaptive long-form inference received empty audio")
 	}
 	settings := r.opts.WhisperAdaptive.normalized()
-	detectionStart := time.Now()
-	probePath, cleanupProbe, err := prepareLanguageProbeWAV(ctx, r.opts, wavPath, settings.LanguageProbeSeconds)
-	if err != nil {
-		return "", nil, err
-	}
-	detected, err := r.inferRequestLocked(ctx, probePath, whisperRequestOptions{
-		Language:       "auto",
-		DetectLanguage: true,
-	})
-	cleanupProbe()
-	if err != nil {
-		return "", nil, err
-	}
-	languageDetectionDuration := time.Since(detectionStart)
-	decodeRequest, err := longFormDecodeRequest(settings, detected.Language)
-	if err != nil {
-		return "", nil, err
+	language := normalizedLanguage(r.opts.Language)
+	decodeRequest := timestampedDecodeRequest(settings, language)
+	var detectedLanguage string
+	var languageProbeVotes []string
+	var languageDetectionDuration time.Duration
+	switch {
+	case r.opts.usesDistributedLanguageProbe(duration + leadingOffset):
+		detectionStart := time.Now()
+		var err error
+		detectedLanguage, languageProbeVotes, err = r.detectDistributedLanguageLocked(ctx, wavPath, sourceSpeech, leadingOffset, duration, settings.LanguageProbeSeconds)
+		if err != nil {
+			return "", nil, err
+		}
+		languageDetectionDuration = time.Since(detectionStart)
+		// The pinned backend accepts both language codes and its own full names.
+		// A second auto request would re-detect language from the sparse start.
+		decodeRequest = timestampedDecodeRequest(settings, languageCode(detectedLanguage))
+	case language == "auto" || strings.TrimSpace(r.opts.Language) == "":
+		detectionStart := time.Now()
+		var err error
+		detectedLanguage, err = r.detectInitialLanguageLocked(ctx, wavPath, settings.LanguageProbeSeconds)
+		if err != nil {
+			return "", nil, err
+		}
+		languageDetectionDuration = time.Since(detectionStart)
+		decodeRequest, err = longFormDecodeRequest(settings, detectedLanguage)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	decoded, err := r.inferRequestLocked(ctx, wavPath, decodeRequest)
 	if err != nil {
@@ -327,7 +344,7 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	var recoveryOffset float64
 	recovered := false
 	tailUnconfirmed := false
-	var reportLoop *vadSpeechSegment
+	var reportReplay *speechReportReplay
 	windowClips := 0
 	if r.opts.ReportFullSpeechCoverage && (err == nil || coverageGap > settings.TrailingCoverageToleranceSeconds) {
 		loop, found, loopErr := reportNativeLoopSpan(decoded, leadingOffset, duration, settings)
@@ -335,10 +352,21 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 			return "", nil, loopErr
 		}
 		if found {
-			reportLoop = &loop
+			reportReplay = &speechReportReplay{span: loop}
 			decoded, windowClips, err = r.retryReportSpeechWindowsLocked(ctx, wavPath, decodeRequest.Language, sourceSpeech, leadingOffset, duration, settings)
+		} else if first, tail, found := reportUnsupportedTailRun(decoded, sourceSpeech, leadingOffset, duration, lastDetectedSpeechEnd, settings); found {
+			reportReplay = &speechReportReplay{span: vadSpeechSegment{leadingOffset + tail.start, leadingOffset + tail.end}, localizedTail: true}
+			decoded, err = r.retryReportTailRunLocked(ctx, wavPath, decodeRequest.Language, decoded, first, tail, settings)
+			windowClips = 1
+		}
+		if reportReplay != nil {
 			if err != nil {
 				return "", nil, err
+			}
+			if reportReplay.localizedTail && len(decoded.Segments) > 0 {
+				if _, _, found := reportUnsupportedTailRun(decoded, sourceSpeech, leadingOffset, duration, lastDetectedSpeechEnd, settings); found {
+					return "", nil, fmt.Errorf("speech tail still contains unsupported repetition after independent retry")
+				}
 			}
 			coverageGap, err = validateTimestampedLongFormResponse(decoded, duration, lastDetectedSpeechEnd, settings.TrailingCoverageToleranceSeconds)
 			if err != nil && coverageGap > settings.TrailingCoverageToleranceSeconds {
@@ -346,7 +374,7 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 			}
 		}
 	}
-	if reportLoop == nil && err != nil && coverageGap > settings.TrailingCoverageToleranceSeconds {
+	if reportReplay == nil && err != nil && coverageGap > settings.TrailingCoverageToleranceSeconds {
 		original := decoded
 		decoded, recoveryOffset, err = r.recoverLongFormTailLocked(ctx, wavPath, decoded, lastDetectedSpeechEnd, decodeRequest, settings)
 		if err == nil {
@@ -381,7 +409,9 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 		diagnostics.TailRecoveryOffsetSeconds = recoveryOffset
 		diagnostics.InitialTrailingCoverageGapSeconds = initialCoverageGap
 	}
-	diagnostics.DetectedLanguage = strings.ToLower(strings.TrimSpace(detected.Language))
+	diagnostics.DetectedLanguage = detectedLanguage
+	diagnostics.DecodingLanguage = decodeRequest.Language
+	diagnostics.LanguageProbeVotes = languageProbeVotes
 	diagnostics.LanguageDetectionSeconds = languageDetectionDuration.Seconds()
 	diagnostics.InitialPromptApplied = decodeRequest.InitialPrompt != ""
 	diagnostics.SpeechWindowRecoveryClips = windowClips
@@ -398,7 +428,7 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	}
 	text := decoded.Text
 	var repeated []string
-	if reportLoop == nil {
+	if reportReplay == nil {
 		text, repeated = collapseWhisperLongFormExactRepetitions(text, settings)
 	}
 	if strictRecovery {
@@ -428,7 +458,7 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	}
 	diagnostics.RemovedTerminalHallucinations = append(diagnostics.RemovedTerminalHallucinations, repeated...)
 	var repetition whisperRepetitionAnalysis
-	if reportLoop == nil {
+	if reportReplay == nil {
 		repetition = analyzeWhisperRepetition(text, settings)
 	}
 	diagnostics.ExtremeRepetitionDetected = repetition.Extreme
@@ -447,8 +477,8 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 		var filtered string
 		var timed []vadSpeechSegment
 		var removed []string
-		if reportLoop == nil && !tailUnconfirmed && !repetition.Extreme {
-			filtered, timed, removed, err = verifyTimedTranscriptWithLocalization(decoded, text, sourceSpeech, leadingOffset, duration, localize)
+		if reportReplay == nil && !tailUnconfirmed && !repetition.Extreme {
+			filtered, timed, removed, err = verifyTimedTranscriptWithLocalization(decoded, text, sourceSpeech, leadingOffset, duration, r.opts.ReportFullSpeechCoverage, localize)
 			if err == nil {
 				err = validateFullSpeechCoverage(sourceSpeech, timed)
 			}
@@ -459,14 +489,16 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 		if err != nil && !r.opts.ReportFullSpeechCoverage {
 			return "", nil, fmt.Errorf("full speech coverage could not be verified: %w", err)
 		}
-		if reportLoop != nil || err != nil || tailUnconfirmed || repetition.Extreme {
-			text, removed, err = annotateUnconfirmedSpeech(decoded, sourceSpeech, leadingOffset, duration, settings, reportLoop)
+		if reportReplay != nil || err != nil || tailUnconfirmed || repetition.Extreme {
+			report, err := annotateUnconfirmedSpeech(decoded, sourceSpeech, leadingOffset, duration, settings, reportReplay)
 			if err != nil {
 				return "", nil, err
 			}
-			diagnostics.RemovedUnsupportedHallucinations = removed
+			diagnostics.RemovedUnsupportedHallucinations = report.removed
+			diagnostics.TranscriptScripts = &report.scripts
+			diagnostics.GroundedTranscriptScripts = &report.groundedScripts
 			diagnostics.SpeechCoverageUnconfirmed = true
-			return text, diagnostics, nil
+			return report.text, diagnostics, nil
 		}
 		text = filtered
 		diagnostics.FirstSegmentStartSeconds = timed[0].start - leadingOffset
@@ -582,21 +614,51 @@ func prepareLanguageProbeWAV(ctx context.Context, opts Options, wavPath string, 
 }
 
 func longFormDecodeRequest(settings WhisperAdaptiveDescriptor, detectedLanguage string) (whisperRequestOptions, error) {
-	detectedLanguage = strings.ToLower(strings.TrimSpace(detectedLanguage))
-	request := whisperRequestOptions{SegmentTimestamps: true}
-	switch detectedLanguage {
-	case "russian", "ru":
-		request.Language = "ru"
-		request.InitialPrompt = settings.RussianInitialPrompt
-		request.CarryInitialPrompt = settings.CarryInitialPrompt
-	case "english", "en":
-		request.Language = "en"
+	switch language := languageCode(detectedLanguage); language {
+	case "ru", "en":
+		return timestampedDecodeRequest(settings, language), nil
 	case "":
 		return whisperRequestOptions{}, fmt.Errorf("whisper.cpp language probe returned no language")
 	default:
-		request.Language = "auto"
+		return timestampedDecodeRequest(settings, "auto"), nil
 	}
-	return request, nil
+}
+
+func timestampedDecodeRequest(settings WhisperAdaptiveDescriptor, language string) whisperRequestOptions {
+	request := whisperRequestOptions{Language: language, SegmentTimestamps: true}
+	if language == "ru" {
+		request.InitialPrompt = settings.RussianInitialPrompt
+		request.CarryInitialPrompt = settings.CarryInitialPrompt
+	}
+	return request
+}
+
+func languageCode(language string) string {
+	language = strings.ToLower(strings.TrimSpace(language))
+	switch language {
+	case "russian":
+		return "ru"
+	case "english":
+		return "en"
+	default:
+		return language
+	}
+}
+
+func (counts *TranscriptScriptCounts) addText(text string) {
+	for _, current := range text {
+		if !unicode.IsLetter(current) {
+			continue
+		}
+		switch {
+		case unicode.Is(unicode.Cyrillic, current):
+			counts.CyrillicLetters++
+		case unicode.Is(unicode.Latin, current):
+			counts.LatinLetters++
+		default:
+			counts.OtherLetters++
+		}
+	}
 }
 
 func validateTimestampedLongFormResponse(decoded whisperResponse, expectedDuration, lastDetectedSpeechEnd, coverageTolerance float64) (float64, error) {
@@ -694,7 +756,8 @@ func prepareAdaptiveWAV(ctx context.Context, opts Options, wavPath, tempDir stri
 		routeReason: adaptiveRouteShortMedia,
 		cleanup:     func() {},
 	}
-	if !opts.checksFullSpeechCoverage() && duration >= settings.LongMediaSeconds {
+	scanAll := opts.checksFullSpeechCoverage() || opts.usesDistributedLanguageProbe(duration)
+	if !scanAll && duration >= settings.LongMediaSeconds {
 		started := time.Now()
 		prepared, err := prepareLongFormWAV(ctx, opts, wavPath, tempDir, duration)
 		base.longFormPreparationDuration = time.Since(started)
@@ -717,7 +780,7 @@ func prepareAdaptiveWAV(ctx context.Context, opts Options, wavPath, tempDir stri
 	gateStarted := time.Now()
 	var segments []vadSpeechSegment
 	var err error
-	if opts.checksFullSpeechCoverage() {
+	if scanAll {
 		segments, err = scanAllSpeech(ctx, opts, wavPath, tempDir, duration)
 		base.sourceSpeech = segments
 	} else {
@@ -1081,7 +1144,9 @@ func (r *WhisperServerRunner) inferLocked(ctx context.Context, wavPath string) (
 	if err != nil {
 		return "", nil, err
 	}
-	return decoded.Text, whisperDiagnostics(decoded.Segments), nil
+	diagnostics := whisperDiagnostics(decoded.Segments)
+	diagnostics.DecodingLanguage = normalizedLanguage(r.opts.Language)
+	return decoded.Text, diagnostics, nil
 }
 
 func (r *WhisperServerRunner) inferRequestLocked(ctx context.Context, wavPath string, requestOptions whisperRequestOptions) (whisperResponse, error) {
@@ -1129,6 +1194,12 @@ func (r *WhisperServerRunner) inferRequestLocked(ctx context.Context, wavPath st
 	if detail := strings.TrimSpace(decoded.Error); detail != "" {
 		return whisperResponse{}, fmt.Errorf("whisper.cpp inference: %s", detail)
 	}
+	if r.opts.productionProfile && (r.opts.DistributedLanguageProbe || normalizedLanguage(r.opts.Language) != ProductionLanguage) {
+		if decoded.Task != "transcribe" ||
+			(requestLanguage != ProductionLanguage && languageCode(decoded.Language) != languageCode(requestLanguage)) {
+			return whisperResponse{}, fmt.Errorf("whisper.cpp did not confirm transcription in the requested language mode %q", requestLanguage)
+		}
+	}
 	return decoded, nil
 }
 
@@ -1162,6 +1233,7 @@ func streamWhisperRequest(
 	fields := map[string]string{
 		"response_format":  "verbose_json",
 		"language":         language,
+		"translate":        "false",
 		"temperature":      strconv.FormatFloat(settings.Temperature, 'f', -1, 64),
 		"temperature_inc":  strconv.FormatFloat(settings.TemperatureIncrement, 'f', -1, 64),
 		"best_of":          strconv.Itoa(settings.BestOf),
