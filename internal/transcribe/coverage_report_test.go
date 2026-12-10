@@ -10,10 +10,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+func TestUnconfirmedSpeechRangesExcludeCoveredWordsAndSilence(t *testing.T) {
+	speech := []vadSpeechSegment{{1, 10}, {11, 12}, {13, 14}, {16, 20}}
+	words := []vadSpeechSegment{{0, 3}, {2, 4}, {6, 8}, {8.5, 9}, {16.5, 21}}
+	// The last span is within the existing tolerance. The separate short
+	// speech islands have no text and must not pull the quiet gaps into the report.
+	want := []vadSpeechSegment{{4, 6}, {8, 8.5}, {9, 10}, {11, 12}, {13, 14}}
+	if got := unconfirmedSpeechRanges(speech, words); !slices.Equal(got, want) {
+		t.Fatalf("unconfirmed speech = %v, want %v", got, want)
+	}
+}
 
 func TestReportFullSpeechCoverageFromSingleNativeDecode(t *testing.T) {
 	first := coverageFixtureSegment(0.2, 1, "Начало разговора.")
@@ -148,6 +160,10 @@ esac
 				}
 				header := req.MultipartForm.File["file"][0]
 				duration := wavPCM16MonoDuration(header.Size)
+				if strings.HasPrefix(header.Filename, ".asr-speech-gap-") {
+					_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration})
+					return
+				}
 				if duration == 20 {
 					fullDecodes.Add(1)
 					if row.name == "cancellation never publishes" {

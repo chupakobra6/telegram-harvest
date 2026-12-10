@@ -473,6 +473,13 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	if err != nil {
 		return "", nil, err
 	}
+	var gapWindows, gapSegments int
+	if !strictRecovery && !r.opts.ReportFullSpeechCoverage {
+		decoded, gapWindows, gapSegments, err = r.recoverLongFormGapsLocked(ctx, wavPath, decodeRequest.Language, decoded, sourceSpeech, leadingOffset, duration, lastDetectedSpeechEnd, settings)
+		if err != nil {
+			return "", nil, err
+		}
+	}
 	diagnostics := whisperDiagnostics(decoded.Segments)
 	diagnostics.TimestampedSegments = true
 	diagnostics.DecodedAudioDurationSeconds = decoded.Duration
@@ -494,6 +501,8 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 	diagnostics.LanguageDetectionSeconds = languageDetectionDuration.Seconds()
 	diagnostics.InitialPromptApplied = decodeRequest.InitialPrompt != ""
 	diagnostics.SpeechWindowRecoveryClips = windowClips
+	diagnostics.SpeechGapRecoveryWindows = gapWindows
+	diagnostics.SpeechGapRecoveredSegments = gapSegments
 	diagnostics.SubtitleTailRecoveryApplied = reportReplay.has(speechReplaySubtitleTail)
 	diagnostics.LeadingBoilerplateRecoveryApplied = reportReplay.has(speechReplayLeadingBoilerplate)
 	terminal := strings.TrimSpace(decoded.Segments[len(decoded.Segments)-1].Text)
@@ -571,7 +580,14 @@ func (r *WhisperServerRunner) inferLongFormLocked(ctx context.Context, wavPath s
 			return "", nil, fmt.Errorf("full speech coverage could not be verified: %w", err)
 		}
 		if reportReplay != nil || err != nil || tailUnconfirmed || repetition.Extreme {
-			report, err := annotateUnconfirmedSpeech(decoded, sourceSpeech, leadingOffset, duration, settings, reportReplay)
+			recoverGaps := func(missing, occupied []vadSpeechSegment) ([]whisperSegment, error) {
+				segments, windows, err := r.recoverSpeechGapsLocked(ctx, wavPath, decodeRequest.Language,
+					sourceSpeech, missing, occupied, leadingOffset, math.Min(decoded.Duration, duration), decoded.Segments, settings)
+				diagnostics.SpeechGapRecoveryWindows = windows
+				diagnostics.SpeechGapRecoveredSegments = len(segments)
+				return segments, err
+			}
+			report, err := annotateUnconfirmedSpeech(decoded, sourceSpeech, leadingOffset, duration, settings, reportReplay, recoverGaps)
 			if err != nil {
 				return "", nil, err
 			}
@@ -890,6 +906,9 @@ func prepareAdaptiveWAV(ctx context.Context, opts Options, wavPath, tempDir stri
 		base.lastSpeechEnd = lastSpeech
 		return base, nil
 	}
+	// This route already ran VAD over the entire input (either in one pass
+	// or via scanAllSpeech). Keep the source ranges for internal gaps.
+	base.sourceSpeech = segments
 	started := time.Now()
 	if opts.ReportFullSpeechCoverage {
 		prepared, err := prepareReportWAV(ctx, opts, wavPath, tempDir, reportPCM, base)

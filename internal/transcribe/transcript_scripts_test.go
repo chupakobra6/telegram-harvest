@@ -17,7 +17,7 @@ func TestReportedTranscriptScriptsIncludePublishedWordsButNotGeneratedNotes(t *t
 		},
 	}
 	report, err := annotateUnconfirmedSpeech(decoded, []vadSpeechSegment{{1, 3}, {8, 9}}, 0, 10,
-		ProductionWhisperAdaptive().normalized(), nil)
+		ProductionWhisperAdaptive().normalized(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

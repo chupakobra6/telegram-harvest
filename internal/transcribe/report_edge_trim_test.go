@@ -61,6 +61,10 @@ func TestReportEdgeTrimKeepsQuietSignalAndSourceTimeline(t *testing.T) {
 			return
 		}
 		defer file.Close()
+		if strings.HasPrefix(header.Filename, ".asr-speech-gap-") {
+			_ = json.NewEncoder(w).Encode(whisperResponse{Language: "ru", Task: "transcribe", Duration: wavPCM16MonoDuration(header.Size)})
+			return
+		}
 		if !strings.HasPrefix(header.Filename, ".asr-report-edges-") {
 			t.Errorf("expected edge-trimmed WAV, got %q", header.Filename)
 		}
@@ -106,7 +110,7 @@ func TestReportEdgeTrimKeepsQuietSignalAndSourceTimeline(t *testing.T) {
 	}
 	if !result.Diagnostics.SpeechCoverageUnconfirmed ||
 		!strings.Contains(result.Text, "[00:00:05.000] Первая фраза.") ||
-		!strings.Contains(result.Text, "[00:00:11.000–00:00:15.000] Обнаружена речь") {
+		!strings.Contains(result.Text, "[00:00:14.000–00:00:15.000] Обнаружена речь") {
 		t.Fatalf("coverage report did not use original timestamps:\n%s", result.Text)
 	}
 	if sourceAfter, err := os.ReadFile(path); err != nil || !bytes.Equal(sourceAfter, sourceBefore) {

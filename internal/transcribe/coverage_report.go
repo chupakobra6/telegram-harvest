@@ -16,9 +16,10 @@ import (
 const reportMaxSecondsPerLexicalUnit = 2.0
 
 type coverageReportEvent struct {
-	span vadSpeechSegment
-	text string
-	note string
+	span       vadSpeechSegment
+	text       string
+	note       string
+	standalone bool
 }
 
 type speechReplayCause int
@@ -63,7 +64,9 @@ type speechCoverageReport struct {
 	groundedScripts TranscriptScriptCounts
 }
 
-func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset, duration float64, settings WhisperAdaptiveDescriptor, replay *speechReportReplay) (speechCoverageReport, error) {
+type reportGapRecovery func(missing, occupied []vadSpeechSegment) ([]whisperSegment, error)
+
+func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeechSegment, offset, duration float64, settings WhisperAdaptiveDescriptor, replay *speechReportReplay, recoverGaps reportGapRecovery) (speechCoverageReport, error) {
 	remaining := strings.Join(strings.Fields(decoded.Text), " ")
 	var events []coverageReportEvent
 	var grounded []vadSpeechSegment
@@ -177,7 +180,30 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 		events = append(events, replay.provenance...)
 	}
 
-	for _, missing := range unconfirmedSpeechRanges(sourceSpeech, grounded) {
+	missingRanges := unconfirmedSpeechRanges(sourceSpeech, grounded)
+	if recoverGaps != nil && len(missingRanges) > 0 {
+		var occupied []vadSpeechSegment
+		for _, event := range events {
+			if event.text != "" && event.span.start < event.span.end {
+				occupied = append(occupied, event.span)
+			}
+		}
+		recovered, err := recoverGaps(missingRanges, occupied)
+		if err != nil {
+			return speechCoverageReport{}, err
+		}
+		for _, segment := range recovered {
+			span := vadSpeechSegment{offset + *segment.Start, offset + *segment.End}
+			events = append(events, coverageReportEvent{span: span, text: segment.Text, standalone: true})
+			grounded = append(grounded, span)
+			groundedText = append(groundedText, segment.Text)
+		}
+		if len(recovered) > 0 {
+			slices.SortFunc(grounded, func(a, b vadSpeechSegment) int { return cmp.Compare(a.start, b.start) })
+			missingRanges = unconfirmedSpeechRanges(sourceSpeech, grounded)
+		}
+	}
+	for _, missing := range missingRanges {
 		events = append(events, coverageReportEvent{span: missing, note: "Обнаружена речь, но для этого интервала нет подтверждённого текста."})
 	}
 	slices.SortStableFunc(events, func(a, b coverageReportEvent) int { return cmp.Compare(a.span.start, b.span.start) })
@@ -270,10 +296,23 @@ func unconfirmedSpeechRanges(sourceSpeech, timed []vadSpeechSegment) []vadSpeech
 		if detectedSpeechCoverageError(speech, covered) == nil {
 			continue
 		}
-		if previous := len(missing) - 1; previous >= 0 && speech.start-missing[previous].end <= maxTranscriptSilenceSeconds {
-			missing[previous].end = speech.end
-		} else {
-			missing = append(missing, speech)
+		// Keep the existing per-VAD acceptance threshold, but only report the
+		// parts of a failing interval not already supported by timed words.
+		cursor := speech.start
+		for _, segment := range timed[first:] {
+			if segment.start >= speech.end {
+				break
+			}
+			if cursor < segment.start {
+				missing = append(missing, vadSpeechSegment{cursor, segment.start})
+			}
+			cursor = math.Max(cursor, segment.end)
+			if cursor >= speech.end {
+				break
+			}
+		}
+		if cursor < speech.end {
+			missing = append(missing, vadSpeechSegment{cursor, speech.end})
 		}
 	}
 	return missing
@@ -298,6 +337,11 @@ func formatCoverageReport(events []coverageReportEvent) string {
 			if event.text != "" {
 				report.WriteString(event.text + "\n")
 			}
+			continue
+		}
+		if event.standalone {
+			flush()
+			fmt.Fprintf(&report, "\n[%s] %s\n", coverageReportTime(event.span.start), event.text)
 			continue
 		}
 		if len(paragraph) >= 5 || event.span.start-end > 2 || event.span.end-start > 30 {

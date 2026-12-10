@@ -90,6 +90,10 @@ Speech segment 5: start = 5100, end = 5300`
 				}
 				file := req.MultipartForm.File["file"][0]
 				duration := wavPCM16MonoDuration(file.Size)
+				if strings.HasPrefix(file.Filename, ".asr-speech-gap-") {
+					_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Task: "transcribe", Language: "russian"})
+					return
+				}
 				if !strings.HasPrefix(file.Filename, ".asr-report-window-") {
 					fullDecodes.Add(1)
 					_ = json.NewEncoder(w).Encode(whisperResponse{Duration: duration, Text: nativeText, Segments: nativeSegments, Task: "transcribe", Language: "russian"})
@@ -334,7 +338,7 @@ func TestReportExactLoopWithoutDetectedSpeechDoesNotInvalidateSupportedSpeech(t 
 	decoded := whisperResponse{Duration: 60, Text: phrase, Segments: []whisperSegment{coverageFixtureSegment(1, 3, phrase)}}
 	sourceSpeech := []vadSpeechSegment{{1, 3}}
 	replay := &speechReportReplay{regions: []speechReplayRegion{{span: vadSpeechSegment{20, 40}}}}
-	report, err := annotateUnconfirmedSpeech(decoded, sourceSpeech, 0, 60, ProductionWhisperAdaptive().normalized(), replay)
+	report, err := annotateUnconfirmedSpeech(decoded, sourceSpeech, 0, 60, ProductionWhisperAdaptive().normalized(), replay, nil)
 	if err != nil || !strings.Contains(report.text, phrase) || !strings.Contains(report.text, "в интервале без обнаруженной речи") {
 		t.Fatalf("loop outside detected speech must not invalidate the grounded report: %v\n%s", err, report.text)
 	}
@@ -373,7 +377,7 @@ func TestReportSpeechWindowRecoveryDoesNotCountOneWordOverLongSpeech(t *testing.
 				decoded.Segments = append(decoded.Segments, coverageFixtureSegment(60, 80, good))
 			}
 			loop := vadSpeechSegment{first.start, end}
-			generated, err := annotateUnconfirmedSpeech(decoded, intervals, 0, end, settings, &speechReportReplay{regions: []speechReplayRegion{{span: loop}}})
+			generated, err := annotateUnconfirmedSpeech(decoded, intervals, 0, end, settings, &speechReportReplay{regions: []speechReplayRegion{{span: loop}}}, nil)
 			report := generated.text
 			if row.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), row.wantErr) || report != "" {

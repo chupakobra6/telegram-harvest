@@ -142,6 +142,7 @@ type WhisperAdaptiveDescriptor struct {
 	IsolatedTailAlignmentSeconds     float64 `json:"isolated_tail_alignment_seconds"`
 	IsolatedTailGainDB               int     `json:"isolated_tail_gain_db"`
 	IsolatedTailLimiterPeak          float64 `json:"isolated_tail_limiter_peak"`
+	SpeechGapRecoveryPolicy          string  `json:"speech_gap_recovery_policy"`
 	ShortDecodeStrategy              string  `json:"short_decode_strategy"`
 	LongDecodeStrategy               string  `json:"long_decode_strategy"`
 	RepetitionPolicy                 string  `json:"repetition_policy"`
@@ -193,6 +194,8 @@ type Diagnostics struct {
 	RemovedUnsupportedHallucinations  []string                `json:"removed_unsupported_hallucinations,omitempty"`
 	LocalizedSpeechVerificationClips  int                     `json:"localized_speech_verification_clips,omitempty"`
 	SpeechWindowRecoveryClips         int                     `json:"speech_window_recovery_clips,omitempty"`
+	SpeechGapRecoveryWindows          int                     `json:"speech_gap_recovery_windows,omitempty"`
+	SpeechGapRecoveredSegments        int                     `json:"speech_gap_recovered_segments,omitempty"`
 
 	ReportEdgeTrim                    *ReportEdgeTrimDiagnostics `json:"report_edge_trim,omitempty"`
 	SubtitleTailRecoveryApplied       bool                       `json:"subtitle_tail_recovery_applied,omitempty"`
@@ -282,7 +285,7 @@ func (o Options) Descriptor() Descriptor {
 		descriptor.FullSpeechCoveragePolicy = fullSpeechCoveragePolicy
 	}
 	if o.ReportFullSpeechCoverage {
-		descriptor.FullSpeechCoveragePolicy += "+annotated-draft-window-recovery-v5"
+		descriptor.FullSpeechCoveragePolicy += "+annotated-draft-window-recovery-v6"
 	}
 	return descriptor
 }
@@ -492,6 +495,7 @@ func (o WhisperAdaptiveOptions) normalized() WhisperAdaptiveDescriptor {
 		IsolatedTailAlignmentSeconds:     quietTailSpanToleranceSeconds,
 		IsolatedTailGainDB:               quietTailGainDB,
 		IsolatedTailLimiterPeak:          quietTailLimiterPeak,
+		SpeechGapRecoveryPolicy:          "bounded-agreed-original-and-gained-gap-v1",
 		ShortDecodeStrategy:              whisperShortFormStrategy,
 		LongDecodeStrategy:               whisperLongFormStrategy,
 		RepetitionPolicy:                 whisperRepetitionPolicy,

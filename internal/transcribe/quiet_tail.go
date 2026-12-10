@@ -64,21 +64,36 @@ func (r *WhisperServerRunner) recoverIsolatedTailLocked(ctx context.Context, tai
 	if err := extractASRWAVRange(ctx, r.opts, tailPath, isolatedPath, offset, tailDuration-offset); err != nil {
 		return whisperSegment{}, err
 	}
-	request = whisperRequestOptions{Language: request.Language, SegmentTimestamps: true, TokenTimestamps: true}
+	island = vadSpeechSegment{start: island.start - offset, end: island.end - offset}
+	segment, err := r.decodeAgreedSpeechLocked(ctx, isolatedPath, request.Language, lastSpeech-offset, island, settings, false)
+	if err != nil {
+		return whisperSegment{}, err
+	}
+	start, end := offset+*segment.Start, offset+*segment.End
+	segment.Start, segment.End = &start, &end
+	checked := whisperResponse{Text: segment.Text, Duration: tailDuration, Segments: []whisperSegment{segment}}
+	if _, err := validateTimestampedLongFormResponse(checked, tailDuration, lastSpeech, settings.TrailingCoverageToleranceSeconds); err != nil {
+		return whisperSegment{}, err
+	}
+	return segment, ctx.Err()
+}
+
+// Require the original and gained PCM to independently support the same
+// words and timing. A VAD hit or a plausible guess from only one is not text.
+func (r *WhisperServerRunner) decodeAgreedSpeechLocked(ctx context.Context, isolatedPath, language string, lastSpeech float64, island vadSpeechSegment, settings WhisperAdaptiveDescriptor, gapEvidence bool) (whisperSegment, error) {
+	request := whisperRequestOptions{Language: language, SegmentTimestamps: true, TokenTimestamps: true}
 	raw, err := r.inferRequestLocked(ctx, isolatedPath, request)
 	if err != nil {
 		return whisperSegment{}, err
 	}
 	isolatedSize := fileSize(isolatedPath)
 	isolatedDuration := wavPCM16MonoDuration(isolatedSize)
-	isolatedLastSpeech := lastSpeech - offset
-	isolatedIsland := vadSpeechSegment{start: island.start - offset, end: island.end - offset}
-	rawSpan, err := isolatedTailTokenSpan(raw, isolatedDuration, isolatedLastSpeech, settings.TrailingCoverageToleranceSeconds, isolatedIsland)
+	rawSpan, err := isolatedTailTokenSpan(raw, isolatedDuration, lastSpeech, settings.TrailingCoverageToleranceSeconds, island, gapEvidence)
 	if err != nil {
 		return whisperSegment{}, err
 	}
 
-	boostedPath, cleanupBoosted, err := temporaryWAV(filepath.Dir(tailPath), ".asr-isolated-tail-gain-*.wav")
+	boostedPath, cleanupBoosted, err := temporaryWAV(filepath.Dir(isolatedPath), ".asr-isolated-tail-gain-*.wav")
 	if err != nil {
 		return whisperSegment{}, err
 	}
@@ -93,15 +108,16 @@ func (r *WhisperServerRunner) recoverIsolatedTailLocked(ctx context.Context, tai
 	if err != nil {
 		return whisperSegment{}, err
 	}
-	boostedSpan, err := isolatedTailTokenSpan(boosted, isolatedDuration, isolatedLastSpeech, settings.TrailingCoverageToleranceSeconds, isolatedIsland)
+	boostedSpan, err := isolatedTailTokenSpan(boosted, isolatedDuration, lastSpeech, settings.TrailingCoverageToleranceSeconds, island, gapEvidence)
 	if err != nil {
 		return whisperSegment{}, err
 	}
-	if rawSpan.lexicalText != boostedSpan.lexicalText {
+	if rawSpan.lexicalText != boostedSpan.lexicalText ||
+		gapEvidence && normalizeLocalCoverageText(raw.Text) != normalizeLocalCoverageText(boosted.Text) {
 		return whisperSegment{}, fmt.Errorf("isolated tail decodes disagree on the complete text")
 	}
-	start := offset + math.Max(rawSpan.start, boostedSpan.start)
-	end := offset + math.Min(rawSpan.end, boostedSpan.end)
+	start := math.Max(rawSpan.start, boostedSpan.start)
+	end := math.Min(rawSpan.end, boostedSpan.end)
 	if math.Abs(rawSpan.start-boostedSpan.start) > quietTailSpanToleranceSeconds ||
 		math.Abs(rawSpan.end-boostedSpan.end) > quietTailSpanToleranceSeconds ||
 		!overlappingTailTokens(rawSpan.speechTokens, boostedSpan.speechTokens) {
@@ -115,10 +131,6 @@ func (r *WhisperServerRunner) recoverIsolatedTailLocked(ctx context.Context, tai
 		End:                   &end,
 		AverageLogProbability: math.Min(rawDiagnostics.MeanAverageLogProb, boostedDiagnostics.MeanAverageLogProb),
 		NoSpeechProbability:   math.Max(rawDiagnostics.MaximumNoSpeechProb, boostedDiagnostics.MaximumNoSpeechProb),
-	}
-	checked := whisperResponse{Text: segment.Text, Duration: tailDuration, Segments: []whisperSegment{segment}}
-	if _, err := validateTimestampedLongFormResponse(checked, tailDuration, lastSpeech, settings.TrailingCoverageToleranceSeconds); err != nil {
-		return whisperSegment{}, err
 	}
 	return segment, ctx.Err()
 }
@@ -156,7 +168,7 @@ func overlappingTailTokens(raw, boosted []vadSpeechSegment) bool {
 	return false
 }
 
-func isolatedTailTokenSpan(response whisperResponse, duration, lastSpeech, tolerance float64, island vadSpeechSegment) (isolatedTailSpan, error) {
+func isolatedTailTokenSpan(response whisperResponse, duration, lastSpeech, tolerance float64, island vadSpeechSegment, allowPointSubwords bool) (isolatedTailSpan, error) {
 	if !(response.Duration > 0 && math.Abs(response.Duration-duration) <= quietTailWAVDurationToleranceSeconds) {
 		return isolatedTailSpan{}, fmt.Errorf("isolated tail response duration does not match its WAV")
 	}
@@ -177,29 +189,50 @@ func isolatedTailTokenSpan(response whisperResponse, duration, lastSpeech, toler
 		}
 	}
 	var segments strings.Builder
-	start, previousStart, end := -1.0, -1.0, -1.0
+	start, previousStart, previousEnd, end := -1.0, -1.0, -1.0, -1.0
 	limit := math.Min(response.Duration, duration)
 	var speechTokens []vadSpeechSegment
 	for _, segment := range response.Segments {
 		var words strings.Builder
+		wordStarted, wordTimed, afterSeparator := false, false, false
 		for _, word := range segment.Words {
 			words.WriteString(word.Word)
 			if normalizeTailLexicalText(word.Word) == "" {
+				afterSeparator = afterSeparator || word.Word != ""
 				continue
 			}
 			if word.Start == nil || word.End == nil ||
-				!(*word.Start >= 0 && *word.Start >= previousStart && *word.End > *word.Start && *word.End >= end && *word.End <= limit) {
+				!(*word.Start >= 0 && *word.Start >= previousStart && *word.End >= *word.Start && *word.End >= previousEnd && *word.End <= limit) ||
+				(!allowPointSubwords && *word.End == *word.Start) {
 				return isolatedTailSpan{}, fmt.Errorf("isolated tail returned invalid lexical token timing")
 			}
+			// Despite its name, whisper.cpp's `words` contains BPE pieces.
+			// A point timestamp on one piece can be valid, but every whole
+			// word must have a positive-duration piece before we use it.
+			if afterSeparator || strings.TrimLeftFunc(word.Word, unicode.IsSpace) != word.Word {
+				if wordStarted && !wordTimed {
+					return isolatedTailSpan{}, fmt.Errorf("isolated tail returned a word without timed speech")
+				}
+				wordTimed = false
+			}
+			wordStarted, afterSeparator = true, false
+			previousStart, previousEnd = *word.Start, *word.End
+			if *word.End == *word.Start {
+				continue
+			}
+			wordTimed = true
 			if start < 0 {
 				start = *word.Start
 			}
+			end = *word.End
 			speechStart := math.Max(*word.Start, island.start)
 			speechEnd := math.Min(*word.End, island.end)
 			if speechStart < speechEnd {
 				speechTokens = append(speechTokens, vadSpeechSegment{start: speechStart, end: speechEnd})
 			}
-			previousStart, end = *word.Start, *word.End
+		}
+		if wordStarted && !wordTimed {
+			return isolatedTailSpan{}, fmt.Errorf("isolated tail returned a word without timed speech")
 		}
 		if normalizeTailLexicalText(words.String()) != normalizeTailLexicalText(segment.Text) {
 			return isolatedTailSpan{}, fmt.Errorf("isolated tail tokens do not account for the segment text")
