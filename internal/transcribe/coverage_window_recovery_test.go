@@ -26,13 +26,18 @@ func TestReportFullSpeechCoverageRecoversAPathologicalNativeLoop(t *testing.T) {
 		name        string
 		wantError   string
 		wantMissing bool
+		attempts    int32
+		wantLines   int
 	}{
-		{name: "independent equal phrases are not one loop"},
-		{name: "one unrecovered window is annotated", wantMissing: true},
-		{name: "only early useful text", wantError: "did not ground enough detected speech"},
-		{name: "replay has no detected speech support", wantError: "no usable text supported"},
-		{name: "replay is another loop", wantError: "speech window returned an extreme repetition loop"},
-		{name: "replay has malformed mapping", wantError: "speech window text does not match"},
+		{name: "independent equal phrases are not one loop", attempts: 6, wantLines: 6},
+		{name: "one unrecovered window is annotated", attempts: 6, wantLines: 5, wantMissing: true},
+		{name: "one looping window recovered", attempts: 8, wantLines: 7},
+		{name: "both halves loop", attempts: 8, wantLines: 5, wantMissing: true},
+		{name: "only early useful text", attempts: 6, wantError: "did not ground enough detected speech"},
+		{name: "replay has no detected speech support", attempts: 6, wantError: "no usable text supported"},
+		{name: "all windows and halves loop", attempts: 18, wantError: "speech window retry did not return usable text"},
+		{name: "replay has malformed mapping", attempts: 1, wantError: "speech window text does not match"},
+		{name: "half has malformed mapping", attempts: 4, wantError: "speech window text does not match"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -78,25 +83,38 @@ printf '%s\n' 'Detected 6 speech segments:' \
 					return
 				}
 				index := replays.Add(1)
-				if duration != 2.5 || req.FormValue("language") != "ru" || req.FormValue("no_timestamps") != "false" || req.FormValue("prompt") != "" {
+				wantDuration := 2.5
+				switch row.name {
+				case "one looping window recovered", "both halves loop", "half has malformed mapping":
+					if index == 4 || index == 5 {
+						wantDuration = 1.25
+					}
+				case "all windows and halves loop":
+					if index%3 != 1 {
+						wantDuration = 1.25
+					}
+				}
+				if duration != wantDuration || req.FormValue("language") != "ru" || req.FormValue("no_timestamps") != "false" || req.FormValue("prompt") != "" {
 					t.Errorf("invalid independent window: duration=%.3f, settings=%v", duration, req.MultipartForm.Value)
 				}
 				reply := whisperResponse{Duration: duration}
 				switch {
-				case row.name == "only early useful text" && index > 1, row.wantMissing && index == 3:
+				case row.name == "only early useful text" && index > 1, row.name == "one unrecovered window is annotated" && index == 3:
 					// A structurally valid but empty recognition remains a gap.
 				case row.name == "replay has no detected speech support":
 					reply.Text = good
 					reply.Segments = []whisperSegment{coverageFixtureSegment(0, 0.1, good)}
-				case row.name == "replay is another loop":
+				case row.name == "all windows and halves loop",
+					row.name == "both halves loop" && index >= 3 && index <= 5,
+					(row.name == "one looping window recovered" || row.name == "half has malformed mapping") && index == 3:
 					reply.Text = strings.TrimSpace(strings.Repeat(loop+" ", 5))
-					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, 2.25, reply.Text)}
-				case row.name == "replay has malformed mapping":
+					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, duration-.25, reply.Text)}
+				case row.name == "replay has malformed mapping", row.name == "half has malformed mapping" && index == 4:
 					reply.Text = good + " Нет метки."
-					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, 2.25, good)}
+					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, duration-.25, good)}
 				default:
 					reply.Text = good
-					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, 2.25, good)}
+					reply.Segments = []whisperSegment{coverageFixtureSegment(.25, duration-.25, good)}
 				}
 				_ = json.NewEncoder(w).Encode(reply)
 			}))
@@ -109,6 +127,9 @@ printf '%s\n' 'Detected 6 speech segments:' \
 			if fullDecodes.Load() != 1 {
 				t.Fatalf("full decodes = %d, want one", fullDecodes.Load())
 			}
+			if replays.Load() != row.attempts {
+				t.Fatalf("speech window attempts = %d, want %d", replays.Load(), row.attempts)
+			}
 			if row.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), row.wantError) {
 					t.Fatalf("failed recovery = %v, want %q", err, row.wantError)
@@ -119,14 +140,10 @@ printf '%s\n' 'Detected 6 speech segments:' \
 				return
 			}
 			if err != nil || result.Diagnostics == nil || !result.Diagnostics.SpeechCoverageUnconfirmed ||
-				result.Diagnostics.FullSpeechCoverageValidated || result.Diagnostics.SpeechWindowRecoveryClips != 6 || replays.Load() != 6 {
+				result.Diagnostics.FullSpeechCoverageValidated || result.Diagnostics.SpeechWindowRecoveryClips != int(row.attempts) {
 				t.Fatalf("window recovery = %+v, %v", result, err)
 			}
-			wantLines := 6
-			if row.wantMissing {
-				wantLines = 5
-			}
-			if strings.Contains(result.Text, loop) || strings.Count(result.Text, good) != wantLines ||
+			if strings.Contains(result.Text, loop) || strings.Count(result.Text, good) != row.wantLines ||
 				!strings.Contains(result.Text, "[00:00:11.000–00:00:53.000] Первичное распознавание зациклилось") ||
 				(strings.Contains(result.Text, "[00:00:21.000–00:00:23.000] Обнаружена речь") != row.wantMissing) {
 				t.Fatalf("unexpected recovered text:\n%s", result.Text)

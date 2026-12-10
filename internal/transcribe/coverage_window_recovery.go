@@ -2,11 +2,14 @@ package transcribe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
 	"strings"
 )
+
+var errReportSpeechWindowLoop = errors.New("speech window returned an extreme repetition loop")
 
 const (
 	reportSpeechWindowSeconds    = 28.0
@@ -92,14 +95,16 @@ func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context
 	windows := planReportSpeechWindows(source, offset, offset+duration)
 	combined := whisperResponse{Duration: duration}
 	var transcript strings.Builder
-	for _, window := range windows {
+	attempts := 0
+	decode := func(window vadSpeechSegment) error {
+		attempts++
 		reply, start, err := r.decodeReportSpeechWindowLocked(ctx, wavPath, language,
 			vadSpeechSegment{window.start - offset, window.end - offset}, settings)
 		if err != nil {
-			return whisperResponse{}, 0, fmt.Errorf("report speech retry at %.3f..%.3fs: %w", window.start, window.end, err)
+			return fmt.Errorf("report speech retry at %.3f..%.3fs: %w", window.start, window.end, err)
 		}
 		if len(reply.Segments) == 0 {
-			continue
+			return nil
 		}
 		for _, segment := range reply.Segments {
 			absoluteStart := start + *segment.Start
@@ -109,12 +114,37 @@ func (r *WhisperServerRunner) retryReportSpeechWindowsLocked(ctx context.Context
 		}
 		transcript.WriteString(strings.TrimSpace(reply.Text))
 		transcript.WriteByte('\n')
+		return nil
+	}
+	for _, window := range windows {
+		err := decode(window)
+		if !errors.Is(err, errReportSpeechWindowLoop) {
+			if err != nil {
+				return whisperResponse{}, 0, err
+			}
+			continue
+		}
+		// Isolate a looping recognition once. Never stitch its repeated
+		// text into the result or spread retries to healthy windows.
+		firstMS := math.Ceil((window.start - offset) * 1000)
+		lastMS := math.Floor((window.end - offset) * 1000)
+		if lastMS-firstMS < 2 {
+			continue
+		}
+		middle := offset + math.Floor((firstMS+lastMS)/2)/1000
+		for _, half := range [2]vadSpeechSegment{{window.start, middle}, {middle, window.end}} {
+			if err := decode(half); err != nil && !errors.Is(err, errReportSpeechWindowLoop) {
+				return whisperResponse{}, 0, err
+			}
+			// A repeated half remains a gap; the final report measures
+			// coverage against the original VAD intervals, including it.
+		}
 	}
 	combined.Text = strings.TrimSpace(transcript.String())
 	if len(combined.Segments) == 0 {
 		return whisperResponse{}, 0, fmt.Errorf("speech window retry did not return usable text")
 	}
-	return combined, len(windows), nil
+	return combined, attempts, nil
 }
 
 func (r *WhisperServerRunner) decodeReportSpeechWindowLocked(ctx context.Context, wavPath, language string, window vadSpeechSegment, settings WhisperAdaptiveDescriptor) (whisperResponse, float64, error) {
@@ -154,7 +184,7 @@ func (r *WhisperServerRunner) decodeReportSpeechWindowLocked(ctx context.Context
 		return whisperResponse{}, 0, fmt.Errorf("speech window text does not match timestamped segments")
 	}
 	if analyzeWhisperRepetition(reply.Text, settings).Extreme {
-		return whisperResponse{}, 0, fmt.Errorf("speech window returned an extreme repetition loop")
+		return whisperResponse{}, 0, errReportSpeechWindowLoop
 	}
 	// Do not extend local evidence into the next window, even if FFmpeg's
 	// WAV comment or the backend duration rounded past the requested range.
