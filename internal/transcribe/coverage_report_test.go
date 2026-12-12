@@ -288,3 +288,29 @@ esac
 		})
 	}
 }
+
+func TestCoverageReportKeepsRepeatsOnlyAtDistinctSpans(t *testing.T) {
+	decoded := whisperResponse{
+		Duration: 6,
+		Text:     "На сегодня всё. всем пока всем пока пока пока пока до завтра",
+		Segments: []whisperSegment{
+			coverageFixtureSegment(0, 2, "На сегодня всё."),
+			coverageFixtureSegment(3, 3.5, "всем пока"),
+			coverageFixtureSegment(3, 3, "всем пока"),
+			coverageFixtureSegment(4, 4, "пока"),
+			coverageFixtureSegment(4, 4, "пока"),
+			coverageFixtureSegment(5, 5, "пока"),
+			coverageFixtureSegment(5, 5, "до завтра"),
+		},
+	}
+	report, err := annotateUnconfirmedSpeech(decoded, []vadSpeechSegment{{0, 2}, {3, 3.5}}, 0, 6, ProductionWhisperAdaptive().normalized(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(report.text, "По этим меткам речь не подтверждена") != 5 {
+		t.Fatal(report.text)
+	}
+	if strings.Count(report.text, "всем пока") != 1 || strings.Count(report.text, "\nпока\n") != 2 || !strings.Contains(report.text, "до завтра") {
+		t.Fatal(report.text)
+	}
+}

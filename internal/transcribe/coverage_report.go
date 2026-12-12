@@ -207,6 +207,28 @@ func annotateUnconfirmedSpeech(decoded whisperResponse, sourceSpeech []vadSpeech
 		events = append(events, coverageReportEvent{span: missing, note: "Обнаружена речь, но для этого интервала нет подтверждённого текста."})
 	}
 	slices.SortStableFunc(events, func(a, b coverageReportEvent) int { return cmp.Compare(a.span.start, b.span.start) })
+	// Whisper may repeat a line as zero-duration echoes at the same onset.
+	// Retain the timed line and all diagnostics, even for discarded echoes.
+	seenAtStart := make(map[string]int)
+	for i := range events {
+		event := &events[i]
+		if i == 0 || event.span.start != events[i-1].span.start {
+			clear(seenAtStart)
+		}
+		if event.text == "" {
+			continue
+		}
+		if previous, ok := seenAtStart[event.text]; ok {
+			if event.span.start == event.span.end {
+				event.text = ""
+				continue
+			}
+			if events[previous].span.start == events[previous].span.end {
+				events[previous].text = ""
+			}
+		}
+		seenAtStart[event.text] = i
+	}
 	report := speechCoverageReport{text: formatCoverageReport(events), removed: removed}
 	for _, event := range events {
 		report.scripts.addText(event.text)
@@ -337,6 +359,9 @@ func formatCoverageReport(events []coverageReportEvent) string {
 			if event.text != "" {
 				report.WriteString(event.text + "\n")
 			}
+			continue
+		}
+		if event.text == "" {
 			continue
 		}
 		if event.standalone {

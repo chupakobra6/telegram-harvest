@@ -285,7 +285,7 @@ func (o Options) Descriptor() Descriptor {
 		descriptor.FullSpeechCoveragePolicy = fullSpeechCoveragePolicy
 	}
 	if o.ReportFullSpeechCoverage {
-		descriptor.FullSpeechCoveragePolicy += "+annotated-draft-window-recovery-v6"
+		descriptor.FullSpeechCoveragePolicy += "+annotated-draft-window-recovery-v7"
 	}
 	return descriptor
 }
