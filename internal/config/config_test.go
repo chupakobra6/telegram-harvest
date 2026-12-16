@@ -266,6 +266,7 @@ func TestLoadRejectsInvalidIntegerEnv(t *testing.T) {
 
 func TestValidateRuntimeChecksRequiredAndBounds(t *testing.T) {
 	valid := Config{
+		Mode:        ModeStudy,
 		AppID:       1,
 		AppHash:     "hash",
 		SessionPath: ".sessions/study.json",
@@ -279,6 +280,9 @@ func TestValidateRuntimeChecksRequiredAndBounds(t *testing.T) {
 		name string
 		edit func(*Config)
 	}{
+		{"missing mode", func(c *Config) { c.Mode = "" }},
+		{"unknown mode", func(c *Config) { c.Mode = "future" }},
+		{"missing account", func(c *Config) { c.Mode = ModeAccount }},
 		{"missing app id", func(c *Config) { c.AppID = 0 }},
 		{"missing app hash", func(c *Config) { c.AppHash = "" }},
 		{"missing session", func(c *Config) { c.SessionPath = "" }},
@@ -298,6 +302,7 @@ func TestValidateRuntimeChecksRequiredAndBounds(t *testing.T) {
 
 func TestValidateLoginAllowsInteractivePhone(t *testing.T) {
 	cfg := Config{
+		Mode:        ModeStudy,
 		AppID:       1,
 		AppHash:     "hash",
 		SessionPath: ".sessions/study.json",
@@ -410,6 +415,21 @@ func clearTelegramConfigEnv(t *testing.T) {
 	for _, prefix := range prefixes {
 		for _, suffix := range suffixes {
 			t.Setenv(prefix+suffix, "")
+		}
+	}
+}
+
+func TestInvalidModeCannotInheritStudy(t *testing.T) {
+	for _, mode := range []Mode{"", "future"} {
+		cfg := Config{Mode: mode}
+		if cfg.ProfileName() != "" || cfg.EnvName("APP_ID") != "" {
+			t.Errorf("mode %q inherited a profile", mode)
+		}
+		if path, err := cfg.RuntimeLockPath(); err == nil || path != "" {
+			t.Errorf("mode %q: path=%q err=%v", mode, path, err)
+		}
+		if _, err := loadMode(mode, "", ""); err == nil {
+			t.Errorf("loaded mode %q", mode)
 		}
 	}
 }

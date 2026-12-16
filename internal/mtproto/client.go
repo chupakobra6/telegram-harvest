@@ -718,6 +718,9 @@ func (s *Session) DumpOutgoingRange(ctx context.Context, opts harvest.OutgoingRa
 		stats.RPCPacing = s.RPCPacingStats()
 	}()
 	opts = normalizeOutgoingRangeOptions(opts)
+	if _, err := dailyProofPolicy(opts.History); err != nil {
+		return harvest.OutgoingStats{}, err
+	}
 	if opts.Start.IsZero() {
 		return harvest.OutgoingStats{}, fmt.Errorf("start time is required")
 	}
@@ -779,21 +782,24 @@ func (s *Session) DumpOutgoingRange(ctx context.Context, opts harvest.OutgoingRa
 			stats.DialogsChanged++
 		case dailyDialogNew:
 			stats.DialogsNew++
-		}
-		if dialogPlan.Kind == dailyDialogFull && !chat.LastMessageAt.IsZero() && chat.LastMessageAt.Before(opts.Start) {
-			stats.DialogsSkipped++
-			if opts.Progress != nil {
-				if err := opts.Progress(harvest.OutgoingProgress{
-					Chat:       chat,
-					Skipped:    true,
-					SkipReason: "before_range",
-					Total:      len(records),
-					FloodWaits: s.FloodWaits(),
-				}); err != nil {
-					return harvest.OutgoingStats{}, err
+		case dailyDialogFull:
+			if !chat.LastMessageAt.IsZero() && chat.LastMessageAt.Before(opts.Start) {
+				stats.DialogsSkipped++
+				if opts.Progress != nil {
+					if err := opts.Progress(harvest.OutgoingProgress{
+						Chat:       chat,
+						Skipped:    true,
+						SkipReason: "before_range",
+						Total:      len(records),
+						FloodWaits: s.FloodWaits(),
+					}); err != nil {
+						return harvest.OutgoingStats{}, err
+					}
 				}
+				continue
 			}
-			continue
+		default:
+			return harvest.OutgoingStats{}, fmt.Errorf("unknown daily dialog scan kind %d", dialogPlan.Kind)
 		}
 
 		dialogOpts := opts
@@ -1250,6 +1256,10 @@ func (s *Session) collectDailyHistory(
 	downloader *downloadCoordinator,
 	load dailyHistoryBatchLoader,
 ) ([]harvest.MessageRecord, harvest.HistoryStats, error) {
+	proof, err := dailyProofPolicy(opts.History)
+	if err != nil {
+		return nil, harvest.HistoryStats{}, err
+	}
 	topicByID := map[int]harvest.Topic{}
 	records := make([]harvest.MessageRecord, 0)
 	stats := harvest.HistoryStats{ScannedThroughMessageID: opts.History.MinID}
@@ -1350,11 +1360,10 @@ func (s *Session) collectDailyHistory(
 		}
 		if pageComplete {
 			stats.CheckpointProofCandidates++
-			switch effectiveCheckpointProofMode(opts.History) {
-			case harvest.CheckpointProofEnforced:
+			if proof.enforce {
 				stats.CheckpointProofStops++
 				stats.Complete = true
-			case harvest.CheckpointProofShadow:
+			} else if proof.shadow {
 				shadowProofPending = true
 			}
 		}
@@ -1373,14 +1382,21 @@ func (s *Session) collectDailyHistory(
 	return records, stats, nil
 }
 
-func effectiveCheckpointProofMode(opts harvest.HistoryOptions) harvest.CheckpointProofMode {
-	if opts.CheckpointProofMode != harvest.CheckpointProofAuto {
-		return opts.CheckpointProofMode
+type checkpointProofPolicy struct{ enforce, shadow bool }
+
+func dailyProofPolicy(opts harvest.HistoryOptions) (checkpointProofPolicy, error) {
+	switch opts.CheckpointProofMode {
+	case harvest.CheckpointProofAuto:
+		return checkpointProofPolicy{enforce: opts.DialogCheckpoint.Enabled}, nil
+	case harvest.CheckpointProofDisabled:
+		return checkpointProofPolicy{}, nil
+	case harvest.CheckpointProofShadow:
+		return checkpointProofPolicy{shadow: true}, nil
+	case harvest.CheckpointProofEnforced:
+		return checkpointProofPolicy{enforce: true}, nil
+	default:
+		return checkpointProofPolicy{}, fmt.Errorf("unknown checkpoint proof mode %d", opts.CheckpointProofMode)
 	}
-	if opts.DialogCheckpoint.Enabled {
-		return harvest.CheckpointProofEnforced
-	}
-	return harvest.CheckpointProofDisabled
 }
 
 func dailyCheckpointPageComplete(

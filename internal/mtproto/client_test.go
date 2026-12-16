@@ -1689,3 +1689,10 @@ func TestTranscriptCachePathIsIsolatedByWhisperModel(t *testing.T) {
 		t.Fatalf("cache paths collide: %s", smallPath)
 	}
 }
+
+func TestInvalidCheckpointProofModeStopsBeforeCollection(t *testing.T) {
+	opts := harvest.OutgoingRangeOptions{Start: time.Unix(1, 0), End: time.Unix(2, 0), History: harvest.HistoryOptions{CheckpointProofMode: 255}}
+	if _, err := (&Session{}).DumpOutgoingRange(context.Background(), opts, nil); err == nil || !strings.Contains(err.Error(), "checkpoint proof mode") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

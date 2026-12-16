@@ -103,16 +103,20 @@ func LoadAccount(name string) (Config, error) {
 
 func (c Config) ProfileName() string {
 	switch c.Mode {
-	case ModeMain:
-		return "main"
+	case ModeMain, ModeStudy:
+		return string(c.Mode)
 	case ModeAccount:
-		return c.AccountName
-	default:
-		return "study"
+		if validateAccountName(c.AccountName) == nil {
+			return c.AccountName
+		}
 	}
+	return ""
 }
 
 func loadMode(mode Mode, defaultSessionPath string, defaultStateDir string) (Config, error) {
+	if mode != ModeMain && mode != ModeStudy {
+		return Config{}, fmt.Errorf("invalid built-in profile mode %q", mode)
+	}
 	get := func(suffix string) string { return strings.TrimSpace(os.Getenv(envKey(mode, suffix))) }
 	var appID int
 	if raw := get("APP_ID"); raw != "" {
@@ -153,7 +157,10 @@ func envKey(mode Mode, suffix string) string {
 	if mode == ModeMain {
 		return "TG_HARVEST_DAILY_" + suffix
 	}
-	return "TG_HARVEST_STUDY_" + suffix
+	if mode == ModeStudy {
+		return "TG_HARVEST_STUDY_" + suffix
+	}
+	return ""
 }
 
 func (c Config) ValidateLogin() error {
@@ -185,6 +192,9 @@ func (c Config) DailyAdditionalSenderCount() int {
 }
 
 func (c Config) ValidateRuntime() error {
+	if c.ProfileName() == "" {
+		return fmt.Errorf("invalid or missing profile for mode %q", c.Mode)
+	}
 	if c.AppID == 0 {
 		return fmt.Errorf("%s is required", c.EnvName("APP_ID"))
 	}
@@ -226,12 +236,15 @@ func (c Config) LoginCommand() string {
 func (c Config) RuntimeLockPath() (string, error) {
 	sessionPath := strings.TrimSpace(c.SessionPath)
 	if sessionPath == "" {
-		if c.Mode == ModeMain {
+		switch c.Mode {
+		case ModeMain:
 			sessionPath = DefaultMainSessionPath
-		} else if c.Mode == ModeAccount {
-			return "", nil
-		} else {
+		case ModeStudy:
 			sessionPath = DefaultSessionPath
+		case ModeAccount:
+			return "", nil
+		default:
+			return "", fmt.Errorf("no default session for mode %q", c.Mode)
 		}
 	}
 	info, err := os.Lstat(sessionPath)
