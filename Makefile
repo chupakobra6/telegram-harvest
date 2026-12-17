@@ -20,7 +20,7 @@ TRANSCRIPTION_FLAGS = \
 
 .PHONY: message-prepare message-show message-send message-draft
 
-.PHONY: help setup build check-build-inputs install fmt fmt-check test race check audit verify account-add account-list doctor login daily daily-catchup daily-download-media transcribe-file chats topics dump sync account-sync account-folders account-organize interview-topic-update interview-topic-publish print-shop-publish direct-reply interview-topic-replace-video download-media compact agent-view refresh-agent-view clean
+.PHONY: help setup build check-build-inputs install fmt fmt-check test race check check-enums audit verify account-add account-list doctor login daily daily-catchup daily-download-media transcribe-file chats topics dump sync account-sync account-folders account-organize interview-topic-update interview-topic-publish print-shop-publish direct-reply interview-topic-replace-video download-media compact agent-view refresh-agent-view clean
 
 help:
 	@printf "Available commands:\\n"
@@ -30,7 +30,7 @@ help:
 	@printf "  make fmt     # gofmt project files\\n"
 	@printf "  make test    # go test ./...\\n"
 	@printf "  make race    # run tests with the race detector\\n"
-	@printf "  make check   # formatting, module, vet, and test validation\\n"
+	@printf "  make check   # formatting, modules, enum switches, vet, and tests\\n"
 	@printf "  make audit   # static analysis and reachable vulnerability scan\\n"
 	@printf "  make verify  # full local validation\\n"
 	@printf "  make account-add ACCOUNT_NAME=work API_PROFILE=main # register a full-account profile\\n"
@@ -120,14 +120,16 @@ test:
 race:
 	go test -race ./...
 
-check: fmt-check
+check: fmt-check check-enums
 	go mod tidy -diff
 	go mod verify
 	go vet ./...
 	go test ./...
 
-audit:
+check-enums:
 	go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./...
+
+audit: check-enums
 	go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 	go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
