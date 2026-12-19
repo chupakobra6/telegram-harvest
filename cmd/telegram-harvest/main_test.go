@@ -547,6 +547,26 @@ func TestRunCompactAndAgentViewUseStateDirRelativePaths(t *testing.T) {
 	}
 }
 
+func TestReadSelectorDiagnosticDoesNotExpandStudyScope(t *testing.T) {
+	cfg := config.Config{Mode: config.ModeStudy, AllowedChats: []string{"12345", "user:67890"}}
+	for _, allowed := range []string{"12345", "user:67890"} {
+		if err := ensureAllowedChat(cfg, allowed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, denied := range []string{"user:999", "67890", "basic_group:67890", "user:012345", "user:12345:1"} {
+		if err := ensureAllowedChat(cfg, denied); err == nil || !strings.Contains(err.Error(), "outside TG_HARVEST_STUDY_ALLOWED_CHATS") {
+			t.Fatalf("unexpected result for %q: %v", denied, err)
+		}
+	}
+	for _, kind := range []string{"user", "basic_group", "supergroup", "channel"} {
+		err := ensureAllowedChat(cfg, kind+":12345")
+		if err == nil || !strings.Contains(err.Error(), "verify the peer type") || !strings.Contains(err.Error(), "--chat 12345") {
+			t.Fatalf("missing numeric selector guidance for %s: %v", kind, err)
+		}
+	}
+}
+
 func TestRunReadCommandsRefuseChatsOutsideAllowlistBeforeRuntimeAccess(t *testing.T) {
 	dir := t.TempDir()
 	env := map[string]string{

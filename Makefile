@@ -44,7 +44,7 @@ help:
 	@printf "  make transcribe-file PROFILE=main INPUT=... OUTPUT=... [ASR_LANGUAGE=auto|ru|en] [REQUIRE_FULL_SPEECH_COVERAGE=1|REPORT_FULL_SPEECH_COVERAGE=1] # local ASR\\n"
 	@printf "  make chats PROFILE=study # list dialogs; ALL=1 includes ordinary + archived; QUERY='вшэ' filters\\n"
 	@printf "  make topics PROFILE=study # list topics for CHAT=<allowed forum id>\\n"
-	@printf "  make dump PROFILE=study # dump allowed study chat; CHAT=... OUT=...\\n"
+	@printf "  make dump PROFILE=study # dump allowed study chat; CHAT=<listed-id-or-username> OUT=...\\n"
 	@printf "  make sync PROFILE=study # exhaustive incremental; REFRESH_FROM=YYYY-MM-DD rechecks edits\\n"
 	@printf "  make sync PROFILE=main DOWNLOAD_MEDIA=1 TRANSCRIBE=1 [RETAIN_TRANSCRIPTION_MEDIA=1] [TRANSCRIBE_VIDEO=...] [TRANSCRIPT_DIR=...]\\n"
 	@printf "  make account-sync PROFILE=<account-name> # full account history after login; REFRESH_FROM=YYYY-MM-DD rechecks edits\\n"

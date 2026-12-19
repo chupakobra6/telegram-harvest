@@ -268,7 +268,7 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "  --profile work login  # enter this account's phone, Telegram code and optional 2FA password")
 	fmt.Fprintln(out, "  me [--json]")
 	fmt.Fprintln(out, "  arina-webview -- /absolute/consumer [args...]  # main only; verified bot menu, credential on consumer stdin")
-	fmt.Fprintln(out, "  chats [--all | --limit 300] --query вшэ [--json]  # output is filtered by the study allowlist when set")
+	fmt.Fprintln(out, "  chats [--all | --limit 300] --query вшэ [--json]  # study allowlist applies; for numeric entries use the first column as --chat without a type prefix")
 	fmt.Fprintln(out, "  topics --chat <allowed-id-or-username> --limit 200 [--json]")
 	fmt.Fprintln(out, "  account-sync  # registered accounts only; resume/update all available dialogs")
 	fmt.Fprintln(out, "  account-folders  # registered bound account; read existing folder filters as private JSON")
@@ -2142,7 +2142,13 @@ func ensureAllowedChat(cfg config.Config, chat string) error {
 	if cfg.ChatAllowed(chat) {
 		return nil
 	}
-	return fmt.Errorf("chat %q is outside %s; refusing to read outside study scope", chat, cfg.EnvName("ALLOWED_CHATS"))
+	kind, id, typed := strings.Cut(strings.TrimSpace(chat), ":")
+	if typed && (kind == "user" || kind == "basic_group" || kind == "supergroup" || kind == "channel") {
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil && n > 0 && strconv.FormatInt(n, 10) == id && cfg.ChatAllowed(id) {
+			return fmt.Errorf("typed selector %q is not allowed; verify the peer type and identity in chats --all --query %s, then use --chat %s only for that matching dialog", chat, id, id)
+		}
+	}
+	return fmt.Errorf("chat %q is outside %s; refusing to read outside study scope; verify the profile and allowed ID or username with chats --all --query", chat, cfg.EnvName("ALLOWED_CHATS"))
 }
 
 func verifyRegisteredReadAccount(ctx context.Context, cfg config.Config, session *mtproto.Session) error {
