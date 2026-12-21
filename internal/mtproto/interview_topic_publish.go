@@ -601,7 +601,11 @@ func loadPublicationJournal(journalPath string, minimumID int) (topicPublishJour
 }
 
 func savePublishJournal(path string, j topicPublishJournal) error {
-	b, err := json.MarshalIndent(j, "", "  ")
+	return savePrivateJournal(path, j)
+}
+
+func savePrivateJournal(path string, value any) error {
+	b, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
