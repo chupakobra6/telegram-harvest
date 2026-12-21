@@ -32,6 +32,7 @@ func TestFullSpeechLocalizationUsesExactReplayWithoutChangingPublishedText(t *te
 		{name: "same words but invalid clip duration", coarse: expectedReplay, badDuration: true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			ffmpeg := filepath.Join(dir, "ffmpeg")
 			writeCoverageFixtureCommand(t, ffmpeg, `

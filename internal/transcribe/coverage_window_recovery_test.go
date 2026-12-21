@@ -46,6 +46,7 @@ func TestReportFullSpeechCoverageRecoversAPathologicalNativeLoop(t *testing.T) {
 		{name: "half has malformed mapping", attempts: 4, wantError: "speech window text does not match"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			ffmpeg := filepath.Join(dir, "ffmpeg")
 			writeCoverageFixtureCommand(t, ffmpeg, `

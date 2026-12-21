@@ -154,6 +154,7 @@ func TestRunDetailedRequiresFullCoverageOnlyOnRequest(t *testing.T) {
 		{name: "strict silence", strict: true, silence: true, wantError: "no speech detected"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			ffmpeg := filepath.Join(dir, "ffmpeg")
 			writeCoverageFixtureCommand(t, ffmpeg, "for arg do last=\"$arg\"; done\nhead -c 320044 /dev/zero > \"$last\"\n")

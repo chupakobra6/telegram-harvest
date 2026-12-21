@@ -100,6 +100,7 @@ func TestReportFullSpeechCoverageFromSingleNativeDecode(t *testing.T) {
 		{name: "cancellation never publishes", segments: []whisperSegment{first, tail}, wantError: "context canceled"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
