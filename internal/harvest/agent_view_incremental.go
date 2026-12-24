@@ -2,9 +2,11 @@ package harvest
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,7 +17,7 @@ import (
 )
 
 const (
-	agentViewManifestVersion = 3
+	agentViewManifestVersion = 4
 	agentViewManifestName    = ".agent-view-state.json"
 )
 
@@ -23,6 +25,7 @@ type agentViewManifest struct {
 	Version        int                              `json:"version"`
 	SourcePath     string                           `json:"source_path"`
 	SourceSize     int64                            `json:"source_size"`
+	SourceDigest   string                           `json:"source_sha256"`
 	SourceLines    int                              `json:"source_lines"`
 	VisibleRecords int                              `json:"visible_records"`
 	SkippedRecords int                              `json:"skipped_records"`
@@ -97,6 +100,13 @@ func updateAgentMarkdownView(opts AgentViewOptions) (AgentViewStats, error) {
 	if !agentViewManifestCompatible(opts, manifest) || sourceInfo.Size() < manifest.SourceSize {
 		return writeAgentMarkdownView(opts)
 	}
+	prefix, digest, err := agentViewDigests(opts.InputPath, manifest.SourceSize, sourceInfo.Size())
+	if err != nil {
+		return AgentViewStats{}, err
+	}
+	if prefix != manifest.SourceDigest {
+		return writeAgentMarkdownView(opts)
+	}
 	if sourceInfo.Size() == manifest.SourceSize {
 		if err := refreshAgentViewInstructions(opts); err != nil {
 			return AgentViewStats{}, err
@@ -120,6 +130,11 @@ func updateAgentMarkdownView(opts AgentViewOptions) (AgentViewStats, error) {
 			return writeAgentMarkdownView(opts)
 		}
 	}
+	// A failed append must not leave the previous cursor eligible for replay.
+	if err := os.Remove(filepath.Join(opts.OutputDir, agentViewManifestName)); err != nil {
+		return AgentViewStats{}, err
+	}
+	manifest.SourceDigest = digest
 	if len(newRecords) > 0 {
 		sortRecordsNewestFirst(newRecords)
 		if err := appendAgentViewDayFiles(opts.OutputDir, newRecords); err != nil {
@@ -190,7 +205,7 @@ func writeAgentViewManifest(outputDir string, manifest agentViewManifest) error 
 		return fmt.Errorf("encode agent-view manifest: %w", err)
 	}
 	content = append(content, '\n')
-	if err := os.WriteFile(path, content, 0o600); err != nil {
+	if err := writePrivateAtomic(path, content); err != nil {
 		return fmt.Errorf("write agent-view manifest: %w", err)
 	}
 	return nil
@@ -223,6 +238,31 @@ func agentViewManifestCompatible(opts AgentViewOptions, manifest agentViewManife
 		}
 	}
 	return true
+}
+
+// Compare the processed bytes, not just their count. A reset can replace
+// history with equally long rows. Hash both boundaries in one streaming pass.
+func agentViewDigests(path string, offset, size int64) (string, string, error) {
+	if offset < 0 || offset > size {
+		return "", "", fmt.Errorf("invalid agent-view source offset")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.CopyN(h, f, offset); err != nil {
+		return "", "", err
+	}
+	prefix := fmt.Sprintf("%x", h.Sum(nil))
+	if offset == size {
+		return prefix, prefix, nil
+	}
+	if _, err := io.CopyN(h, f, size-offset); err != nil {
+		return "", "", err
+	}
+	return prefix, fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
 func sourceOffsetAtLineBoundary(inputPath string, offset int64) (bool, error) {

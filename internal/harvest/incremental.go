@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/chupakobra6/telegram-harvest/internal/runlock"
@@ -17,19 +18,24 @@ import (
 // The public LastID is a verified lower boundary, not the newest fetched ID.
 // Pages go to a private resumable stage. Only a complete interval is published.
 type incrementalStage struct {
-	Chat       string           `json:"chat"`
-	TopicID    int              `json:"topic_id"`
-	MinID      int              `json:"min_id"`
-	Start      time.Time        `json:"start"`
-	Added      int              `json:"added"`
-	Base       SyncState        `json:"base"`
-	OffsetID   int              `json:"offset_id"`
-	Bytes      int64            `json:"bytes"`
-	Stats      HistoryStats     `json:"stats"`
-	ResultChat Chat             `json:"result_chat"`
-	Ready      bool             `json:"ready"`
-	Outputs    map[string]int64 `json:"outputs,omitempty"`
-	Next       *SyncState       `json:"next,omitempty"`
+	Chat         string           `json:"chat"`
+	TopicID      int              `json:"topic_id"`
+	MinID        int              `json:"min_id"`
+	Start        time.Time        `json:"start"`
+	Added        int              `json:"added"`
+	Base         SyncState        `json:"base"`
+	OffsetID     int              `json:"offset_id"`
+	Bytes        int64            `json:"bytes"`
+	Stats        HistoryStats     `json:"stats"`
+	ResultChat   Chat             `json:"result_chat"`
+	Ready        bool             `json:"ready"`
+	Destinations []string         `json:"destinations,omitempty"`
+	Outputs      map[string]int64 `json:"outputs,omitempty"`
+	Next         *SyncState       `json:"next,omitempty"`
+}
+
+func incrementalPaths(statePath string) (journal, stage string) {
+	return statePath + ".incremental.json", statePath + ".incremental.jsonl"
 }
 
 func runIncrementalSync(ctx context.Context, source HistorySource, opts SyncOptions, state SyncState, stale bool, now func() time.Time) (SyncResult, error) {
@@ -37,9 +43,18 @@ func runIncrementalSync(ctx context.Context, source HistorySource, opts SyncOpti
 	if opts.MergedPath != "" {
 		paths = append(paths, opts.MergedPath)
 	}
-	journalPath, stagePath := opts.StatePath+".incremental.json", opts.StatePath+".incremental.jsonl"
+	journalPath, stagePath := incrementalPaths(opts.StatePath)
 	if err := os.MkdirAll(filepath.Dir(opts.StatePath), 0o700); err != nil {
 		return SyncResult{}, err
+	}
+	// Bind roles before the first page. Output sizes are only known at publication.
+	var destinations []string
+	for _, path := range paths {
+		name, err := runlock.CanonicalPath(path)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		destinations = append(destinations, name)
 	}
 	journal := incrementalStage{Chat: opts.Chat, TopicID: opts.History.TopicID, MinID: opts.History.MinID, Start: opts.History.Start, Base: state}
 	data, err := os.ReadFile(journalPath)
@@ -47,6 +62,9 @@ func runIncrementalSync(ctx context.Context, source HistorySource, opts SyncOpti
 	if exists {
 		if err := json.Unmarshal(data, &journal); err != nil {
 			return SyncResult{}, fmt.Errorf("invalid incremental journal: %w", err)
+		}
+		if journal.Destinations != nil && !slices.Equal(journal.Destinations, destinations) {
+			return SyncResult{}, fmt.Errorf("incremental output paths changed; resume with the original stream and merged output")
 		}
 		if journal.Outputs != nil {
 			// Check before committed-journal cleanup too: only the outputs locked
@@ -87,6 +105,8 @@ func runIncrementalSync(ctx context.Context, source HistorySource, opts SyncOpti
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return SyncResult{}, err
 	}
+	bind := journal.Destinations == nil
+	journal.Destinations = destinations
 	stage, err := os.OpenFile(stagePath, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return SyncResult{}, err
@@ -106,7 +126,7 @@ func runIncrementalSync(ctx context.Context, source HistorySource, opts SyncOpti
 	if _, err := stage.Seek(journal.Bytes, io.SeekStart); err != nil {
 		return SyncResult{}, err
 	}
-	if !exists {
+	if bind {
 		if err := saveIncrementalStage(journalPath, journal); err != nil {
 			return SyncResult{}, err
 		}
@@ -300,7 +320,7 @@ func runIncrementalSync(ctx context.Context, source HistorySource, opts SyncOpti
 			_, err = stage.Seek(0, io.SeekStart)
 		}
 		if err == nil {
-			_, err = io.Copy(file, stage)
+			_, err = io.CopyN(file, stage, journal.Bytes)
 		}
 		if err == nil {
 			err = file.Sync()

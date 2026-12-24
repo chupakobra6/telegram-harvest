@@ -325,3 +325,63 @@ func appendFile(t *testing.T, path, content string) {
 		t.Fatalf("append %s: %v", path, err)
 	}
 }
+
+func TestAgentViewRechecksProcessedPrefix(t *testing.T) {
+	for _, grow := range []bool{false, true} {
+		t.Run(fmt.Sprint(grow), func(t *testing.T) {
+			dir := t.TempDir()
+			opts := AgentViewOptions{InputPath: filepath.Join(dir, "messages.jsonl"), OutputDir: filepath.Join(dir, "view")}
+			row := "{\"chat\":{\"id\":1},\"message_id\":1,\"kind\":\"text\",\"text\":\"oldXYZ\"}\n"
+			writeFile(t, opts.InputPath, row)
+			if _, err := UpdateAgentMarkdownView(opts); err != nil {
+				t.Fatal(err)
+			}
+			changed := strings.Replace(row, "oldXYZ", "newXYZ", 1)
+			if grow {
+				changed += strings.Replace(strings.Replace(row, "oldXYZ", "second", 1), "message_id\":1", "message_id\":2", 1)
+			}
+			writeFile(t, opts.InputPath, changed)
+			stats, err := UpdateAgentMarkdownView(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recent := readFile(t, filepath.Join(opts.OutputDir, "all-recent.md"))
+			if stats.Mode != "rebuild" || !strings.Contains(recent, "newXYZ") || strings.Contains(recent, "oldXYZ") {
+				t.Fatalf("stale view: %s", stats.Mode)
+			}
+		})
+	}
+}
+
+func TestAgentViewRebuildsAfterInterruptedAppend(t *testing.T) {
+	dir := t.TempDir()
+	opts := AgentViewOptions{InputPath: filepath.Join(dir, "messages.jsonl"), OutputDir: filepath.Join(dir, "view")}
+	row := `{"chat":{"id":200,"forum":true},"message_id":1,"date":"2026-05-11T08:00:00Z","kind":"text","topic":{"id":7,"title":"Math"},"text":"first"}` + "\n"
+	writeFile(t, opts.InputPath, row)
+	if _, err := UpdateAgentMarkdownView(opts); err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, opts.InputPath, strings.Replace(strings.Replace(row, "first", "second", 1), `"message_id":1`, `"message_id":2`, 1))
+	index := filepath.Join(opts.OutputDir, "README.md")
+	if err := os.Remove(index); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(index, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpdateAgentMarkdownView(opts); err == nil {
+		t.Fatal("expected index write failure")
+	}
+	if err := os.Remove(index); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, index, "previous index")
+	stats, err := UpdateAgentMarkdownView(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := readFile(t, filepath.Join(opts.OutputDir, "chats", "chat-200", "topics", "topic-7", "2026-05-11.md"))
+	if strings.Count(day, "second") != 1 || stats.Mode != "rebuild" {
+		t.Fatalf("mode=%s copies=%d", stats.Mode, strings.Count(day, "second"))
+	}
+}

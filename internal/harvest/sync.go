@@ -63,12 +63,23 @@ func runSync(ctx context.Context, source HistorySource, opts SyncOptions) (SyncR
 	if opts.StatePath == "" {
 		return SyncResult{}, fmt.Errorf("state path is required")
 	}
-	overlap, err := runlock.PathsOverlap(opts.StreamPath, opts.StatePath, opts.MergedPath)
+	journal, stage := incrementalPaths(opts.StatePath)
+	resources := []string{opts.StreamPath, opts.StatePath, opts.MergedPath, journal, stage}
+	for _, path := range []string{opts.StreamPath, opts.MergedPath} {
+		if path != "" {
+			marker, err := publicationMarker(path)
+			if err != nil {
+				return SyncResult{}, err
+			}
+			resources = append(resources, marker)
+		}
+	}
+	overlap, err := runlock.PathsOverlap(resources...)
 	if err != nil {
 		return SyncResult{}, err
 	}
 	if overlap {
-		return SyncResult{}, fmt.Errorf("stream, state and merged output must differ")
+		return SyncResult{}, fmt.Errorf("stream, state, merged output and recovery files must differ")
 	}
 	for _, path := range []string{opts.StreamPath, opts.MergedPath} {
 		if err := checkPublicationOwner(path, opts.StatePath); err != nil {
@@ -87,8 +98,22 @@ func runSync(ctx context.Context, source HistorySource, opts SyncOptions) (SyncR
 		return SyncResult{}, err
 	}
 	if opts.Reset {
+		if _, err := os.Lstat(journal); err == nil {
+			return SyncResult{}, fmt.Errorf("resume the interrupted incremental sync before resetting the stream")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return SyncResult{}, err
+		}
 		opts.History.MinID = 0
 	} else {
+		if loaded.Records > 0 {
+			info, err := os.Stat(opts.StreamPath)
+			if err != nil {
+				return SyncResult{}, fmt.Errorf("checkpoint has records but stream is unavailable: %w", err)
+			}
+			if !info.Mode().IsRegular() || info.Size() == 0 {
+				return SyncResult{}, fmt.Errorf("checkpoint has records but stream is empty or not a regular file: %s", opts.StreamPath)
+			}
+		}
 		state = loaded
 		if opts.History.All {
 			if state.Backfill == nil || !state.Backfill.Active {

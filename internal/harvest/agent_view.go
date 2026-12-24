@@ -109,6 +109,10 @@ func writeAgentMarkdownView(opts AgentViewOptions) (AgentViewStats, error) {
 	if err != nil {
 		return AgentViewStats{}, fmt.Errorf("stat input: %w", err)
 	}
+	_, digest, err := agentViewDigests(opts.InputPath, 0, sourceInfo.Size())
+	if err != nil {
+		return AgentViewStats{}, err
+	}
 	sortRecordsNewestFirst(records)
 	stats.Mode = "rebuild"
 	stats.Written = len(records)
@@ -127,6 +131,7 @@ func writeAgentMarkdownView(opts AgentViewOptions) (AgentViewStats, error) {
 	}
 	stats.Files = files
 	manifest := buildAgentViewManifest(opts, sourceInfo.Size(), stats, records)
+	manifest.SourceDigest = digest
 	if err := writeAgentViewManifest(opts.OutputDir, manifest); err != nil {
 		return AgentViewStats{}, err
 	}

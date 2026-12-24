@@ -405,3 +405,68 @@ func TestSyncRejectsHardLinkedOutputsBeforeReading(t *testing.T) {
 		t.Fatal("accepted overlapping outputs")
 	}
 }
+
+func TestInterruptedSyncOwnsDestinationsUntilRecovery(t *testing.T) {
+	for _, change := range []string{"redirect", "omit", "swap", "reset"} {
+		t.Run(change, func(t *testing.T) {
+			opts := incrementalFixture(t)
+			source := &pagedIncrementalSource{newest: 260, stopAfter: 1}
+			if _, err := RunSync(t.Context(), source, opts); !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			source.stopAfter = 0
+			changed := opts
+			switch change {
+			case "redirect":
+				changed.MergedPath = filepath.Join(t.TempDir(), "other.jsonl")
+			case "omit":
+				changed.MergedPath = ""
+			case "swap":
+				changed.StreamPath, changed.MergedPath = opts.MergedPath, opts.StreamPath
+			case "reset":
+				changed.History.All, changed.Reset = true, true
+			}
+			if _, err := RunSync(t.Context(), source, changed); err == nil || len(source.options) != 1 {
+				t.Fatalf("interrupted sync repurposed: err=%v calls=%d", err, len(source.options))
+			}
+			alias := filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(opts.MergedPath, alias); err != nil {
+				t.Fatal(err)
+			}
+			opts.MergedPath = alias
+			result, err := RunSync(t.Context(), source, opts)
+			if err != nil || result.State.LastID != 260 || source.options[1].StartOffsetID != 161 {
+				t.Fatalf("recovery failed: %+v %v", result, err)
+			}
+			for _, path := range []string{opts.StreamPath, opts.MergedPath} {
+				if rows := readRecords(t, path); len(rows) != 250 {
+					t.Fatalf("got %d rows", len(rows))
+				}
+			}
+		})
+	}
+}
+
+func TestSyncRejectsMissingStreamOrReservedOutput(t *testing.T) {
+	for _, suffix := range []string{"missing", "empty", ".harvest-pending", ".incremental.json", ".incremental.jsonl"} {
+		t.Run("stream"+suffix, func(t *testing.T) {
+			opts := incrementalFixture(t)
+			if suffix == "missing" || suffix == "empty" {
+				if suffix == "empty" {
+					mustWriteFile(t, opts.StreamPath, nil)
+				}
+				if err := SaveSyncState(opts.StatePath, SyncState{LastID: 10, Records: 1}); err != nil {
+					t.Fatal(err)
+				}
+			} else if suffix == ".harvest-pending" {
+				opts.MergedPath = opts.StreamPath + suffix
+			} else {
+				opts.MergedPath = opts.StatePath + suffix
+			}
+			source := &fakeHistorySource{}
+			if _, err := RunSync(t.Context(), source, opts); err == nil || len(source.seen) != 0 {
+				t.Fatalf("invalid stream accepted: err=%v calls=%d", err, len(source.seen))
+			}
+		})
+	}
+}

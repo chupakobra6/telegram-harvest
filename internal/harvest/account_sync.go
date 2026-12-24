@@ -171,11 +171,6 @@ func syncAccountChat(ctx context.Context, source HistorySource, chat Chat, chatD
 	if err == nil && syncState.Backfill != nil && !syncState.Backfill.Active && !syncState.Backfill.Complete {
 		err = fmt.Errorf("chat %d has an inconsistent full-history checkpoint", chat.ID)
 	}
-	if err == nil && syncState.Records > 0 {
-		if _, statErr := os.Stat(streamPath); statErr != nil {
-			err = fmt.Errorf("chat %d sync state exists but message stream is missing: %w", chat.ID, statErr)
-		}
-	}
 	if err != nil {
 		return syncState, err
 	}
