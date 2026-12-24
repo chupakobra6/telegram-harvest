@@ -63,19 +63,12 @@ func runSync(ctx context.Context, source HistorySource, opts SyncOptions) (SyncR
 	if opts.StatePath == "" {
 		return SyncResult{}, fmt.Errorf("state path is required")
 	}
-	seenPaths := make(map[string]bool)
-	for _, path := range []string{opts.StreamPath, opts.StatePath, opts.MergedPath} {
-		if path == "" {
-			continue
-		}
-		canonical, err := runlock.CanonicalPath(path)
-		if err != nil {
-			return SyncResult{}, err
-		}
-		if seenPaths[canonical] {
-			return SyncResult{}, fmt.Errorf("stream, state and merged output must differ")
-		}
-		seenPaths[canonical] = true
+	overlap, err := runlock.PathsOverlap(opts.StreamPath, opts.StatePath, opts.MergedPath)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if overlap {
+		return SyncResult{}, fmt.Errorf("stream, state and merged output must differ")
 	}
 	for _, path := range []string{opts.StreamPath, opts.MergedPath} {
 		if err := checkPublicationOwner(path, opts.StatePath); err != nil {

@@ -756,15 +756,11 @@ func runDump(cfg config.Config, client *mtproto.Client, args []string, out io.Wr
 	asrPath := ""
 	if strings.TrimSpace(*asrLogPath) != "" {
 		asrPath = resolveOutputPath(cfg.StateDir, *asrLogPath)
-		canonicalLog, err := runlock.CanonicalPath(asrPath)
+		overlap, err := runlock.PathsOverlap(asrPath, outputPath)
 		if err != nil {
 			return err
 		}
-		canonicalOutput, err := runlock.CanonicalPath(outputPath)
-		if err != nil {
-			return err
-		}
-		if canonicalLog == canonicalOutput {
+		if overlap {
 			return fmt.Errorf("dump output and ASR log must differ")
 		}
 	}
@@ -1513,6 +1509,13 @@ func runDailyRangeJobs(
 	paths := make([]string, 0, len(jobs)*3)
 	for _, job := range jobs {
 		paths = append(paths, job.OutputPath, job.MarkdownPath, job.ASRLogPath)
+	}
+	overlap, err := runlock.PathsOverlap(paths...)
+	if err != nil {
+		return harvest.OutgoingStats{}, err
+	}
+	if overlap {
+		return harvest.OutgoingStats{}, fmt.Errorf("daily JSONL, Markdown and ASR log paths must differ")
 	}
 	lock, err := runlock.AcquireResources(paths...)
 	if err != nil {

@@ -391,3 +391,17 @@ func TestIncrementalResumesAfterCancellationWithoutSkippingOrDuplicating(t *test
 		}
 	}
 }
+
+func TestSyncRejectsHardLinkedOutputsBeforeReading(t *testing.T) {
+	opts := incrementalFixture(t)
+	if err := os.WriteFile(opts.StreamPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(opts.StreamPath, opts.MergedPath); err != nil {
+		t.Fatal(err)
+	}
+	source := inspectingHistorySource{inspect: func() { t.Fatal("started reading with overlapping outputs") }}
+	if _, err := RunSync(context.Background(), source, opts); err == nil {
+		t.Fatal("accepted overlapping outputs")
+	}
+}

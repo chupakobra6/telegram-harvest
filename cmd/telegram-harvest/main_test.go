@@ -1377,3 +1377,27 @@ func TestChatsAllRejectsPartialDiscoveryAndAmbiguousLimit(t *testing.T) {
 		t.Fatalf("ambiguous flags reached runtime: %v", err)
 	}
 }
+
+func TestDailyRejectsOverlappingReports(t *testing.T) {
+	job := testDailyJob(t.TempDir(), "2026-06-03", time.Date(2026, 6, 3, 0, 0, 0, 0, time.UTC))
+	job.MarkdownPath = job.OutputPath
+	dumper := &fakeDailyRangeDumper{stats: harvest.OutgoingStats{Complete: true}}
+	_, err := runDailyRangeJobs(t.Context(), dumper, harvest.HistoryOptions{}, dailyOptions{}, []dailyJob{job}, nil, &strings.Builder{})
+	if err == nil || dumper.calls != 0 {
+		t.Fatalf("overlapping reports: calls=%d err=%v", dumper.calls, err)
+	}
+}
+
+func TestDumpRejectsHardLinkedASRLog(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Config{Mode: config.ModeMain, StateDir: dir, SessionPath: filepath.Join(dir, "main.session")}
+	output, log := filepath.Join(dir, "messages.jsonl"), filepath.Join(dir, "asr.jsonl")
+	mustWriteCLIFile(t, output, "existing\n")
+	if err := os.Link(output, log); err != nil {
+		t.Fatal(err)
+	}
+	err := runDump(cfg, nil, []string{"--chat", "self", "--out", output, "--asr-log", log}, &strings.Builder{})
+	if err == nil || !strings.Contains(err.Error(), "dump output and ASR log must differ") {
+		t.Fatalf("unexpected dump result: %v", err)
+	}
+}

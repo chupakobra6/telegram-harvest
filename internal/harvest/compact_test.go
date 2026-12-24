@@ -19,9 +19,13 @@ func TestCompactPreservesInputWhenOutputAliasesIt(t *testing.T) {
 	if err := os.Symlink(input, alias); err != nil {
 		t.Fatal(err)
 	}
-	for _, output := range []string{input, alias} {
+	hardlink := filepath.Join(dir, "hardlink")
+	if err := os.Link(input, hardlink); err != nil {
+		t.Fatal(err)
+	}
+	for _, output := range []string{input, alias, hardlink} {
 		if _, err := WriteCompactTOON(CompactOptions{InputPath: input, OutputPath: output}); err == nil {
-			t.Fatal("JSONL source accepted as compact output")
+			t.Error("JSONL source accepted as compact output")
 		}
 	}
 	data, err := os.ReadFile(input)

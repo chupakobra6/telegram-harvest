@@ -34,15 +34,11 @@ func WriteCompactTOON(opts CompactOptions) (stats CompactStats, err error) {
 	if strings.TrimSpace(opts.InputPath) == "" || strings.TrimSpace(opts.OutputPath) == "" {
 		return stats, fmt.Errorf("input and output paths are required")
 	}
-	input, err := runlock.CanonicalPath(opts.InputPath)
+	overlap, err := runlock.PathsOverlap(opts.InputPath, opts.OutputPath)
 	if err != nil {
 		return stats, err
 	}
-	output, err := runlock.CanonicalPath(opts.OutputPath)
-	if err != nil {
-		return stats, err
-	}
-	if input == output {
+	if overlap {
 		return stats, fmt.Errorf("compact output must differ from JSONL input")
 	}
 	lock, err := runlock.AcquireResources(opts.InputPath, opts.OutputPath)

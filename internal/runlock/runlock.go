@@ -159,3 +159,37 @@ func (r *Resources) Release() error {
 	r.handles = nil
 	return err
 }
+
+// PathsOverlap compares a small set of optional command paths. Canonical
+// names cover missing outputs; existing hard links also share file identity.
+func PathsOverlap(paths ...string) (bool, error) {
+	names := make(map[string]bool)
+	var files []os.FileInfo
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		name, err := CanonicalPath(path)
+		if err != nil {
+			return false, err
+		}
+		if names[name] {
+			return true, nil
+		}
+		names[name] = true
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		for _, other := range files {
+			if os.SameFile(info, other) {
+				return true, nil
+			}
+		}
+		files = append(files, info)
+	}
+	return false, nil
+}
