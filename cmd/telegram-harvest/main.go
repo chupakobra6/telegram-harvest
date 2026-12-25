@@ -140,6 +140,7 @@ func profileCommand(name string, args []string, stdin, stdout *os.File, stderr i
 		"print-shop-publish":            withClient(runPrintShopPublish),
 		"interview-topic-publish":       withClient(runInterviewTopicPublish),
 		"interview-topic-update":        withClient(runInterviewTopicUpdate),
+		"search":                        func(cfg config.Config) error { return runSearch(cfg, args, stdin, stdout) },
 		"compact":                       func(cfg config.Config) error { return runCompact(cfg, args, stdout) },
 		"agent-view":                    func(cfg config.Config) error { return runAgentView(cfg, args, stdout) },
 	}[name]
@@ -292,6 +293,7 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "  dump --chat <allowed-id-or-username> --from 2026-06-11 --to 2026-06-22 --all --out hse-main.jsonl [--download-media --media-dir media --media-sender-id ID] [--transcribe --retain-transcription-media --asr-log asr.jsonl]")
 	fmt.Fprintln(out, "  sync --chat <allowed-id-or-username> --name hse-main [--all --reset] [--merged-out messages.jsonl] [--download-media --media-dir media]")
 	fmt.Fprintln(out, "  download-media --chat <allowed-id-or-username> --message-id 123 --index 1 [--out-dir media-manual]")
+	fmt.Fprintln(out, "  search [--index] [--full] [--context] [--revisions] [--since DATE] FILE.jsonl ... # literal text on stdin")
 	fmt.Fprintln(out, "  compact --in messages.jsonl --out messages.toon [--since 2026-05-01] [--limit 500]")
 	fmt.Fprintln(out, "  agent-view --in messages.jsonl --out-dir agent-view [--recent 300] [--rebuild]")
 }

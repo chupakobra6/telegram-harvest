@@ -62,6 +62,7 @@ help:
 	@printf "  make interview-topic-publish PROFILE=main MANIFEST=/private/review.json [APPLY=1] # dry-run; new posts in fixed interview topic\\n"
 	@printf "  make interview-topic-replace-video PROFILE=main MANIFEST=/private/review.json [APPLY=1] # dry-run; replace audio 2362/2365 with video\\n"
 	@printf "  make download-media PROFILE=study # manual uncapped media fetch; CHAT=... MESSAGE_ID=...\\n"
+	@printf "  bin/telegram-harvest --profile study search [--index] [--full] [--context] [--revisions] [--since DATE] FILE.jsonl ... # phrase on stdin\n"
 	@printf "  make compact PROFILE=study # low-level: compact an existing JSONL for agents\\n"
 	@printf "  make agent-view PROFILE=study # low-level: build Markdown navigation from JSONL\\n"
 	@printf "  make refresh-agent-view PROFILE=study # update Markdown navigation and messages.toon\\n"

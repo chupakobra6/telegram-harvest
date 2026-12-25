@@ -178,10 +178,10 @@ func readAgentViewRecords(opts AgentViewOptions) ([]MessageRecord, AgentViewStat
 
 // JSONL retains history; derived views expose the most recent content per ID.
 func latestMessageRecords(records []MessageRecord) []MessageRecord {
-	positions := make(map[string]int, len(records))
+	positions := make(map[messageKey]int, len(records))
 	result := make([]MessageRecord, 0, len(records))
 	for _, record := range records {
-		key := fmt.Sprintf("%s/%d/%d", record.Chat.Type, record.Chat.ID, record.MessageID)
+		key := keyOf(record)
 		if index, exists := positions[key]; exists {
 			result[index] = record
 		} else {

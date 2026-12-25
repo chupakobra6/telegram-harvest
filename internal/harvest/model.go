@@ -86,6 +86,14 @@ type Attachment struct {
 	TranscriptError  string  `json:"transcript_error,omitempty"`
 }
 
+type messageKey struct {
+	Peer string
+	Chat int64
+	ID   int
+}
+
+func keyOf(m MessageRecord) messageKey { return messageKey{m.Chat.Type, m.Chat.ID, m.MessageID} }
+
 type MessageRecord struct {
 	Source             string       `json:"source"`
 	SourceURL          string       `json:"source_url,omitempty"`

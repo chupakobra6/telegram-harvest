@@ -131,6 +131,7 @@ func TestRunHelpPrintsCommands(t *testing.T) {
 		t.Fatalf("code=%d stderr=%s", code, stderr)
 	}
 	for _, want := range []string{
+		"search [--index]",
 		"agent-view",
 		"compact",
 		"download-media --chat",
